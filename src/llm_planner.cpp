@@ -652,6 +652,11 @@ void LLMPlanner::save_plan(const Plan& plan) {
 
     if (rag_ && rag_->engine) {
         rec.embedding = rag_->engine->embed(Thoth::cleanGoalForStorage(plan.goal));
+        // Do not persist External→TfIdf fallback / wrong-dim vectors as cognate
+        // plan embeddings. Goal text and plan_json are still written.
+        if (!rag_->engine->acceptsStoredEmbedding(rec.embedding)) {
+            rec.embedding.clear();
+        }
     }
 
     memory_->saveCognatePlan(rec);
