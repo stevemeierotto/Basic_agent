@@ -1966,6 +1966,12 @@ std::vector<SQLiteMemoryRepository::WarmMemoryRecord> SQLiteMemoryRepository::se
         if (row.scope != scope || row.embedding.empty()) {
             continue;
         }
+        // Exclude dimension-mismatched rows before ranking/limits so incompatible
+        // historical or poisoned vectors cannot enter the GRAG candidate pool.
+        // Non-vector warm access (getRecentWarmMemory) is unchanged.
+        if (row.embedding.size() != queryEmbedding.size()) {
+            continue;
+        }
         const float score = GragScorer::cosine_similarity(queryEmbedding, row.embedding);
         ranked.push_back({std::move(row), score * (0.5f + 0.5f * row.importance)});
     }

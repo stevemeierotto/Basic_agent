@@ -161,8 +161,11 @@ ChatRetrievalGoal resolveChatRetrievalGoal(
     result.source = "session";
 
     if (const auto cached = cache.lookup(resolved_session, normalized)) {
-        result.embedding = *cached;
-        return result;
+        // Reject incompatible External/TfIdf cache entries; fall through to re-embed.
+        if (embed_engine && embed_engine->acceptsStoredEmbedding(*cached)) {
+            result.embedding = *cached;
+            return result;
+        }
     }
 
     if (!embed_engine) {
@@ -174,6 +177,10 @@ ChatRetrievalGoal resolveChatRetrievalGoal(
         const std::vector<float> embedded = embedStructuredGoal(embed_engine, normalized);
         if (embedded.empty()) {
             result.error = "session goal embed returned empty vector";
+            return result;
+        }
+        if (!embed_engine->acceptsStoredEmbedding(embedded)) {
+            result.error = "session goal embed dimension rejected";
             return result;
         }
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

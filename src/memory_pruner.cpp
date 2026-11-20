@@ -262,6 +262,11 @@ BatchConsolidationOutcome MemoryPruner::consolidateOneBatchInternal(
             warm.embedding.clear();
         } else {
             warm.embedding = embeddingEngine_->embed(embedText);
+            // Reject External→TfIdf fallback / wrong-dim vectors so they never
+            // enter warm_memory_embeddings or GRAG warm retrieval.
+            if (!embeddingEngine_->acceptsStoredEmbedding(warm.embedding)) {
+                warm.embedding.clear();
+            }
         }
         timing.embed_ms = elapsedMs(embedStart, clock_->nowMs());
 
