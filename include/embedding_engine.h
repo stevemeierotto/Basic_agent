@@ -39,6 +39,17 @@ public:
      */
     bool acceptsStoredEmbedding(const std::vector<float>& embedding) const;
 
+    /**
+     * Canonical embedding compatibility id (Repair 2):
+     *   ecid1|<method>|<dim>|<schema>|<n>|<model>
+     * where <n> is the byte length of <model> (model may contain ':' / '|').
+     * External uses getModelName(); local methods use a fixed method token as model.
+     */
+    std::string makeCompatibilityId() const;
+
+    /** Exact byte equality; empty or unequal → not compatible (fail-closed). */
+    static bool compatibilityIdsEqual(const std::string& a, const std::string& b);
+
     // Create embedding vector for text
     std::vector<float> embed(const std::string& text);
 

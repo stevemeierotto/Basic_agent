@@ -536,7 +536,11 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
         // Phase 5: Plan History Reuse logic
         std::string enhanced_goal = goal;
         if (memory_ && rag_) {
-            auto past_plans = memory_->retrieveSimilarPlans(goal_embedding_, Thoth::PlanReuse::kDefaultRetrieveLimit);
+            const std::string live_pin = rag_->engine
+                ? rag_->engine->makeCompatibilityId()
+                : std::string();
+            auto past_plans = memory_->retrieveSimilarPlans(
+                goal_embedding_, Thoth::PlanReuse::kDefaultRetrieveLimit, live_pin);
             if (!past_plans.empty()) {
                 enhanced_goal = goal + build_plan_reuse_context(past_plans);
                 plan_reused_ = true;
@@ -2899,6 +2903,11 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
     }
     record.goal_embedding = goal_embedding_;
     record.plan_origin = Thoth::normalizePlanOrigin(current_plan_.plan_origin);
+    if (!record.goal_embedding.empty() && rag_ && rag_->engine) {
+        record.embedding_compat_id = rag_->engine->makeCompatibilityId();
+    } else {
+        record.embedding_compat_id.clear();
+    }
 
     if (!current_plan_.graph_reinforced) {
         // storePastPlan, saveCognatePlan, then saveTrajectory. Each returns
@@ -2939,6 +2948,11 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
             trajRec.plan_origin = record.plan_origin;
             trajRec.embedding = current_trajectory_.embedding;
             trajRec.created_at = current_trajectory_.created_at;
+            if (!trajRec.embedding.empty() && rag_ && rag_->engine) {
+                trajRec.embedding_compat_id = rag_->engine->makeCompatibilityId();
+            } else {
+                trajRec.embedding_compat_id.clear();
+            }
             if (!memory_->saveTrajectory(trajRec)) return nlohmann::json();
 
             if (graphCampaignHaltEnabled("THOTH_HALT_AFTER_TRAJECTORY_COMMIT")) {

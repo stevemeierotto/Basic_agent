@@ -275,13 +275,22 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
     bool strategy_injected = false;
 
     if (rag_ && rag_->engine && memory_) {
-        const auto goal_embedding = rag_->engine->embed(prompt_goal);
+        auto goal_embedding = rag_->engine->embed(prompt_goal);
+        // Reject External→TfIdf fallback query vectors before EGAR ranking.
+        if (!rag_->engine->acceptsStoredEmbedding(goal_embedding)) {
+            goal_embedding.clear();
+        }
+        const std::string live_pin =
+            goal_embedding.empty() ? std::string() : rag_->engine->makeCompatibilityId();
 
         const auto strategy = selectRelevantStrategy(*memory_, *rag_->engine, goal_embedding);
         if (strategy.has_value()) {
             const std::string embedText = strategy->description + " " + strategy->step_pattern_json;
-            strategy_similarity = GragScorer::cosine_similarity(
-                goal_embedding, rag_->engine->embed(embedText));
+            auto strategy_emb = rag_->engine->embed(embedText);
+            if (!rag_->engine->acceptsStoredEmbedding(strategy_emb)) {
+                strategy_emb.clear();
+            }
+            strategy_similarity = GragScorer::cosine_similarity(goal_embedding, strategy_emb);
             strategy_context = formatStrategyContext(*strategy, strategy_similarity);
             strategy_injected = true;
 
@@ -294,7 +303,7 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
         }
 
         auto trajectories = memory_->retrieveSimilarTrajectories(
-            goal_embedding, Thoth::PlannerInjection::kMaxTrajectoryInject);
+            goal_embedding, Thoth::PlannerInjection::kMaxTrajectoryInject, live_pin);
         if (!trajectories.empty()) {
             trajectory_count = trajectories.size();
             const auto& t = trajectories.front();

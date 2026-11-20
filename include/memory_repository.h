@@ -113,6 +113,8 @@ public:
         int64_t created_at_ms = 0;
         std::vector<float> embedding;
         int embedding_version = 1;
+        /** Repair 2 ecid1 pin; empty = legacy / unknown (vector-ineligible). */
+        std::string embedding_compat_id;
     };
 
     struct MemoryConsolidationRequest {
@@ -129,7 +131,8 @@ public:
         MemoryScope scope,
         const std::vector<float>& queryEmbedding,
         int limit,
-        int embeddingVersion) = 0;
+        int embeddingVersion,
+        const std::string& liveEmbeddingCompatId) = 0;
 
     // Structured Fact Store (Phase 4, Step 4.3)
     struct FactRecord {
@@ -168,6 +171,8 @@ public:
         int failure_count;
         std::vector<float> goal_embedding;
         std::string plan_origin = "unknown";
+        /** Repair 2 ecid1 pin; empty = legacy / unknown (vector-ineligible). */
+        std::string embedding_compat_id;
     };
 
     virtual bool storePastPlan(const PastPlanRecord& plan, int version) = 0;
@@ -265,6 +270,8 @@ public:
         int usage_count = 0; // Phase 7.7
         int tier = 0;        // Phase 7.7 (0: HOT, 1: WARM, 2: COLD)
         std::string plan_origin = "unknown";
+        /** Repair 2 ecid1 pin; empty = legacy / unknown (vector-ineligible). */
+        std::string embedding_compat_id;
     };
 
     virtual bool saveTrajectory(const CognateTrajectoryRecord& record) = 0;

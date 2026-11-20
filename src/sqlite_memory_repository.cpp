@@ -1,5 +1,6 @@
 #include "../include/sqlite_memory_repository.h"
 #include "../include/decision_trace.h"
+#include "../include/embedding_engine.h"
 #include "../include/experience_provenance.h"
 #include "../include/grag_scorer.h"
 #include "../include/memory_consolidation_config.h"
@@ -96,7 +97,8 @@ SQLiteMemoryRepository::SQLiteMemoryRepository(const std::string& dbPath)
             "  failure_count INTEGER NOT NULL,"
             "  goal_embedding BLOB NOT NULL,"
             "  embedding_version INTEGER NOT NULL,"
-            "  plan_origin TEXT NOT NULL DEFAULT 'unknown'"
+            "  plan_origin TEXT NOT NULL DEFAULT 'unknown',"
+            "  embedding_compat_id TEXT"
             ");"
             "CREATE TABLE IF NOT EXISTS graph_nodes ("
             "  id TEXT PRIMARY KEY,"
@@ -181,6 +183,7 @@ SQLiteMemoryRepository::SQLiteMemoryRepository(const std::string& dbPath)
             "  memory_id TEXT NOT NULL,"
             "  embedding BLOB NOT NULL,"
             "  embedding_version INTEGER NOT NULL,"
+            "  embedding_compat_id TEXT,"
             "  PRIMARY KEY (memory_id, embedding_version),"
             "  FOREIGN KEY (memory_id) REFERENCES warm_memory(id) ON DELETE CASCADE"
             ");"
@@ -210,7 +213,8 @@ SQLiteMemoryRepository::SQLiteMemoryRepository(const std::string& dbPath)
             "  created_at INTEGER NOT NULL,"
             "  usage_count INTEGER DEFAULT 0,"
             "  tier INTEGER DEFAULT 0,"
-            "  plan_origin TEXT NOT NULL DEFAULT 'unknown'"
+            "  plan_origin TEXT NOT NULL DEFAULT 'unknown',"
+            "  embedding_compat_id TEXT"
             ");"
             "CREATE TABLE IF NOT EXISTS strategies ("
             "  strategy_id TEXT PRIMARY KEY,"
@@ -369,6 +373,9 @@ SQLiteMemoryRepository::SQLiteMemoryRepository(const std::string& dbPath)
             add_col("trajectories", "plan_origin", "TEXT DEFAULT 'unknown'");
         const bool added_past_plan_origin =
             add_col("past_plans", "plan_origin", "TEXT DEFAULT 'unknown'");
+        add_col("past_plans", "embedding_compat_id", "TEXT");
+        add_col("trajectories", "embedding_compat_id", "TEXT");
+        add_col("warm_memory_embeddings", "embedding_compat_id", "TEXT");
 
         // Strategy table migrations
         add_col("strategies", "description", "TEXT");
@@ -733,7 +740,7 @@ bool SQLiteMemoryRepository::clearPlanEmbeddings(int version) {
 
 bool SQLiteMemoryRepository::storePastPlan(const PastPlanRecord& plan, int version) {
     try {
-        const char* sql = "INSERT OR REPLACE INTO past_plans (plan_id, goal, outline, success_score, duration_ms, failure_count, goal_embedding, embedding_version, plan_origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        const char* sql = "INSERT OR REPLACE INTO past_plans (plan_id, goal, outline, success_score, duration_ms, failure_count, goal_embedding, embedding_version, plan_origin, embedding_compat_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
         sqlite3_stmt* stmt;
         if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
         
@@ -756,6 +763,12 @@ bool SQLiteMemoryRepository::storePastPlan(const PastPlanRecord& plan, int versi
         sqlite3_bind_int(stmt, 8, version);
         const std::string origin = normalizePlanOrigin(plan.plan_origin);
         sqlite3_bind_text(stmt, 9, origin.c_str(), -1, SQLITE_TRANSIENT);
+        // Empty / rejected embeddings must not carry a compatibility id.
+        if (plan.goal_embedding.empty() || plan.embedding_compat_id.empty()) {
+            sqlite3_bind_null(stmt, 10);
+        } else {
+            sqlite3_bind_text(stmt, 10, plan.embedding_compat_id.c_str(), -1, SQLITE_TRANSIENT);
+        }
         
         bool success = (sqlite3_step(stmt) == SQLITE_DONE);
         sqlite3_finalize(stmt);
@@ -766,7 +779,7 @@ bool SQLiteMemoryRepository::storePastPlan(const PastPlanRecord& plan, int versi
 std::vector<MemoryRepository::PastPlanRecord> SQLiteMemoryRepository::getAllPastPlans(int version) {
     std::vector<PastPlanRecord> plans;
     try {
-        const char* sql = "SELECT plan_id, goal, outline, success_score, duration_ms, failure_count, goal_embedding, plan_origin FROM past_plans WHERE embedding_version = ?;";
+        const char* sql = "SELECT plan_id, goal, outline, success_score, duration_ms, failure_count, goal_embedding, plan_origin, embedding_compat_id FROM past_plans WHERE embedding_version = ?;";
         sqlite3_stmt* stmt;
         if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return plans;
         
@@ -789,6 +802,10 @@ std::vector<MemoryRepository::PastPlanRecord> SQLiteMemoryRepository::getAllPast
                 std::memcpy(p.goal_embedding.data(), blob, bytes);
             }
             p.plan_origin = normalizePlanOrigin(safe_col_text(stmt, 7));
+            p.embedding_compat_id = safe_col_text(stmt, 8);
+            if (p.goal_embedding.empty()) {
+                p.embedding_compat_id.clear();
+            }
             
             plans.push_back(std::move(p));
         }
@@ -1173,8 +1190,8 @@ std::vector<MemoryRepository::CognatePlanRecord> SQLiteMemoryRepository::getAllC
 
 bool SQLiteMemoryRepository::saveTrajectory(const CognateTrajectoryRecord& record) {
     try {
-        const char* sql = "INSERT OR REPLACE INTO trajectories (trajectory_id, goal, trajectory_json, success_score, embedding, created_at, usage_count, tier, plan_origin) "
-                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        const char* sql = "INSERT OR REPLACE INTO trajectories (trajectory_id, goal, trajectory_json, success_score, embedding, created_at, usage_count, tier, plan_origin, embedding_compat_id) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
         sqlite3_stmt* stmt;
         if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
 
@@ -1192,6 +1209,11 @@ bool SQLiteMemoryRepository::saveTrajectory(const CognateTrajectoryRecord& recor
         sqlite3_bind_int(stmt, 8, record.tier);
         const std::string origin = normalizePlanOrigin(record.plan_origin);
         sqlite3_bind_text(stmt, 9, origin.c_str(), -1, SQLITE_TRANSIENT);
+        if (record.embedding.empty() || record.embedding_compat_id.empty()) {
+            sqlite3_bind_null(stmt, 10);
+        } else {
+            sqlite3_bind_text(stmt, 10, record.embedding_compat_id.c_str(), -1, SQLITE_TRANSIENT);
+        }
 
         bool success = (sqlite3_step(stmt) == SQLITE_DONE);
         sqlite3_finalize(stmt);
@@ -1201,7 +1223,7 @@ bool SQLiteMemoryRepository::saveTrajectory(const CognateTrajectoryRecord& recor
 
 std::optional<MemoryRepository::CognateTrajectoryRecord> SQLiteMemoryRepository::loadTrajectory(const std::string& trajectory_id) {
     try {
-        const char* sql = "SELECT trajectory_id, goal, trajectory_json, success_score, embedding, created_at, usage_count, tier, plan_origin FROM trajectories WHERE trajectory_id = ?;";
+        const char* sql = "SELECT trajectory_id, goal, trajectory_json, success_score, embedding, created_at, usage_count, tier, plan_origin, embedding_compat_id FROM trajectories WHERE trajectory_id = ?;";
         sqlite3_stmt* stmt;
         if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
 
@@ -1227,6 +1249,10 @@ std::optional<MemoryRepository::CognateTrajectoryRecord> SQLiteMemoryRepository:
             rec.usage_count = sqlite3_column_int(stmt, 6);
             rec.tier = sqlite3_column_int(stmt, 7);
             rec.plan_origin = normalizePlanOrigin(safe_col_text(stmt, 8));
+            rec.embedding_compat_id = safe_col_text(stmt, 9);
+            if (rec.embedding.empty()) {
+                rec.embedding_compat_id.clear();
+            }
             result = rec;
         }
 
@@ -1238,7 +1264,7 @@ std::optional<MemoryRepository::CognateTrajectoryRecord> SQLiteMemoryRepository:
 std::vector<MemoryRepository::CognateTrajectoryRecord> SQLiteMemoryRepository::getAllTrajectories() {
     std::vector<CognateTrajectoryRecord> results;
     try {
-        const char* sql = "SELECT trajectory_id, goal, trajectory_json, success_score, embedding, created_at, usage_count, tier, plan_origin FROM trajectories;";
+        const char* sql = "SELECT trajectory_id, goal, trajectory_json, success_score, embedding, created_at, usage_count, tier, plan_origin, embedding_compat_id FROM trajectories;";
         sqlite3_stmt* stmt;
         if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return results;
 
@@ -1261,6 +1287,10 @@ std::vector<MemoryRepository::CognateTrajectoryRecord> SQLiteMemoryRepository::g
             rec.usage_count = sqlite3_column_int(stmt, 6);
             rec.tier = sqlite3_column_int(stmt, 7);
             rec.plan_origin = normalizePlanOrigin(safe_col_text(stmt, 8));
+            rec.embedding_compat_id = safe_col_text(stmt, 9);
+            if (rec.embedding.empty()) {
+                rec.embedding_compat_id.clear();
+            }
             results.push_back(std::move(rec));
         }
 
@@ -1801,7 +1831,7 @@ bool SQLiteMemoryRepository::consolidateSessionBatch(const MemoryConsolidationRe
             sqlite3_finalize(insert_warm);
 
             const char* insert_embed_sql =
-                "INSERT INTO warm_memory_embeddings (memory_id, embedding, embedding_version) VALUES (?, ?, ?);";
+                "INSERT INTO warm_memory_embeddings (memory_id, embedding, embedding_version, embedding_compat_id) VALUES (?, ?, ?, ?);";
             sqlite3_stmt* insert_embed = nullptr;
             if (sqlite3_prepare_v2(db_->handle, insert_embed_sql, -1, &insert_embed, nullptr) != SQLITE_OK) {
                 rollback();
@@ -1811,6 +1841,11 @@ bool SQLiteMemoryRepository::consolidateSessionBatch(const MemoryConsolidationRe
             sqlite3_bind_blob(insert_embed, 2, warm.embedding.data(),
                               static_cast<int>(warm.embedding.size() * sizeof(float)), SQLITE_STATIC);
             sqlite3_bind_int(insert_embed, 3, warm.embedding_version);
+            if (warm.embedding.empty() || warm.embedding_compat_id.empty()) {
+                sqlite3_bind_null(insert_embed, 4);
+            } else {
+                sqlite3_bind_text(insert_embed, 4, warm.embedding_compat_id.c_str(), -1, SQLITE_TRANSIENT);
+            }
             if (sqlite3_step(insert_embed) != SQLITE_DONE) {
                 sqlite3_finalize(insert_embed);
                 rollback();
@@ -1879,7 +1914,7 @@ static MemoryRepository::WarmMemoryRecord loadWarmRow(sqlite3_stmt* stmt, sqlite
     rec.embedding_version = embeddingVersion;
 
     const char* embed_sql =
-        "SELECT embedding FROM warm_memory_embeddings WHERE memory_id = ? AND embedding_version = ?;";
+        "SELECT embedding, embedding_compat_id FROM warm_memory_embeddings WHERE memory_id = ? AND embedding_version = ?;";
     sqlite3_stmt* embed_stmt = nullptr;
     if (sqlite3_prepare_v2(db, embed_sql, -1, &embed_stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(embed_stmt, 1, rec.id.c_str(), -1, SQLITE_STATIC);
@@ -1891,6 +1926,10 @@ static MemoryRepository::WarmMemoryRecord loadWarmRow(sqlite3_stmt* stmt, sqlite
             rec.embedding.resize(static_cast<size_t>(count));
             if (blob && bytes > 0) {
                 std::memcpy(rec.embedding.data(), blob, static_cast<size_t>(bytes));
+            }
+            rec.embedding_compat_id = safe_col_text(embed_stmt, 1);
+            if (rec.embedding.empty()) {
+                rec.embedding_compat_id.clear();
             }
         }
         sqlite3_finalize(embed_stmt);
@@ -1954,8 +1993,9 @@ std::vector<SQLiteMemoryRepository::WarmMemoryRecord> SQLiteMemoryRepository::se
     MemoryScope scope,
     const std::vector<float>& queryEmbedding,
     int limit,
-    int embeddingVersion) {
-    if (queryEmbedding.empty() || limit <= 0) {
+    int embeddingVersion,
+    const std::string& liveEmbeddingCompatId) {
+    if (queryEmbedding.empty() || limit <= 0 || liveEmbeddingCompatId.empty()) {
         return {};
     }
 
@@ -1966,10 +2006,12 @@ std::vector<SQLiteMemoryRepository::WarmMemoryRecord> SQLiteMemoryRepository::se
         if (row.scope != scope || row.embedding.empty()) {
             continue;
         }
-        // Exclude dimension-mismatched rows before ranking/limits so incompatible
-        // historical or poisoned vectors cannot enter the GRAG candidate pool.
-        // Non-vector warm access (getRecentWarmMemory) is unchanged.
+        // Exclude dimension-mismatched / untagged / wrong-model rows before
+        // ranking/limits. Non-vector warm access (getRecentWarmMemory) is unchanged.
         if (row.embedding.size() != queryEmbedding.size()) {
+            continue;
+        }
+        if (!EmbeddingEngine::compatibilityIdsEqual(row.embedding_compat_id, liveEmbeddingCompatId)) {
             continue;
         }
         const float score = GragScorer::cosine_similarity(queryEmbedding, row.embedding);

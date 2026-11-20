@@ -46,6 +46,8 @@ public:
         int usage_count;
         int tier;
         std::string plan_origin = "unknown";
+        /** Repair 2 ecid1 pin copied from CognateTrajectoryRecord. */
+        std::string embedding_compat_id;
     };
 
     // Constructor / Destructor
@@ -119,14 +121,18 @@ public:
     std::optional<CognatePlanRecord> loadCognatePlan(const std::string& plan_id) const;
     std::vector<PastPlanRecord> retrieveSimilarPlans(
         const std::vector<float>& target_embedding,
-        int limit = Thoth::PlanReuse::kDefaultRetrieveLimit) const;
+        int limit = Thoth::PlanReuse::kDefaultRetrieveLimit,
+        const std::string& live_embedding_compat_id = "") const;
 
     // Cognate Trajectory Persistence (Phase 7.2)
     using CognateTrajectoryRecord = Thoth::MemoryRepository::CognateTrajectoryRecord;
     bool saveTrajectory(const CognateTrajectoryRecord& record);
     std::optional<CognateTrajectoryRecord> loadTrajectory(const std::string& trajectory_id) const;
     std::vector<CognateTrajectoryRecord> getAllTrajectories() const;
-    std::vector<CognateTrajectoryRecord> retrieveSimilarTrajectories(const std::vector<float>& target_embedding, int limit) const;
+    std::vector<CognateTrajectoryRecord> retrieveSimilarTrajectories(
+        const std::vector<float>& target_embedding,
+        int limit,
+        const std::string& live_embedding_compat_id = "") const;
 
     // Cognate Strategy Extraction (Phase 8.2)
     using Strategy = Thoth::Strategy;
@@ -237,10 +243,14 @@ public:
     std::vector<Thoth::MemoryRepository::ArchivedTurnRecord> getArchivedTurns() const;
     std::vector<Thoth::MemoryRepository::WarmMemoryRecord> getRecentWarmMemory(int limit = 5) const;
     std::vector<Thoth::MemoryRepository::WarmMemoryRecord> searchWarmMemory(
-        const std::vector<float>& queryEmbedding, int limit = 5) const;
+        const std::vector<float>& queryEmbedding,
+        int limit = 5,
+        const std::string& live_embedding_compat_id = "") const;
     /** Goal execution: cosine search across all sessions (E2 / cross-session episodic recall). */
     std::vector<Thoth::MemoryRepository::WarmMemoryRecord> searchWarmMemoryAllSessions(
-        const std::vector<float>& queryEmbedding, int limit = 5) const;
+        const std::vector<float>& queryEmbedding,
+        int limit = 5,
+        const std::string& live_embedding_compat_id = "") const;
 
     // Fact Store Access (Phase 4, Step 4.3)
     Thoth::SQLiteMemoryRepository* getSQLiteRepo() const;

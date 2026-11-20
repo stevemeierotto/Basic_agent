@@ -51,7 +51,8 @@ public:
         MemoryScope scope,
         const std::vector<float>& queryEmbedding,
         int limit,
-        int embeddingVersion) override;
+        int embeddingVersion,
+        const std::string& liveEmbeddingCompatId) override;
 
     // Structured Fact Store
     bool upsertFact(const FactRecord& fact) override;

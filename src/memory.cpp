@@ -196,13 +196,22 @@ void Memory::clear() {
     if (repo) repo->clearMessages(activeSessionId);
 }
 
-std::vector<Memory::CognateTrajectoryRecord> Memory::retrieveSimilarTrajectories(const std::vector<float>& target_embedding, int limit) const {
+std::vector<Memory::CognateTrajectoryRecord> Memory::retrieveSimilarTrajectories(
+    const std::vector<float>& target_embedding,
+    int limit,
+    const std::string& live_embedding_compat_id) const {
     std::shared_lock lock(mtx);
-    if (!repo || target_embedding.empty()) return {};
+    if (!repo || target_embedding.empty() || live_embedding_compat_id.empty()) return {};
 
     std::vector<std::pair<std::string, float>> ranked_ids;
 
     for (const auto& entry : trajectory_index_) {
+        if (entry.goal_embedding.empty()) continue;
+        if (entry.goal_embedding.size() != target_embedding.size()) continue;
+        if (!EmbeddingEngine::compatibilityIdsEqual(entry.embedding_compat_id,
+                                                    live_embedding_compat_id)) {
+            continue;
+        }
         // Boost successful plans
         float score = GragScorer::cosine_similarity(target_embedding, entry.goal_embedding);
         if (entry.success_score >= 0.8f) score += 0.1f;
@@ -415,6 +424,7 @@ void Memory::loadTrajectoryIndex() {
         entry.usage_count = t.usage_count;
         entry.tier = t.tier;
         entry.plan_origin = t.plan_origin;
+        entry.embedding_compat_id = t.embedding.empty() ? std::string() : t.embedding_compat_id;
         trajectory_index_.push_back(std::move(entry));
     }
 }
@@ -427,12 +437,15 @@ void Memory::updateTrajectoryIndex(const CognateTrajectoryRecord& record) {
         return e.trajectory_id == record.trajectory_id;
     });
 
+    const std::string pin =
+        record.embedding.empty() ? std::string() : record.embedding_compat_id;
     if (it != trajectory_index_.end()) {
         it->goal_embedding = record.embedding;
         it->success_score = record.success_score;
         it->usage_count = record.usage_count;
         it->tier = record.tier;
         it->plan_origin = record.plan_origin;
+        it->embedding_compat_id = pin;
     } else {
         TrajectoryIndexEntry entry;
         entry.trajectory_id = record.trajectory_id;
@@ -442,6 +455,7 @@ void Memory::updateTrajectoryIndex(const CognateTrajectoryRecord& record) {
         entry.usage_count = record.usage_count;
         entry.tier = record.tier;
         entry.plan_origin = record.plan_origin;
+        entry.embedding_compat_id = pin;
         trajectory_index_.push_back(std::move(entry));
     }
 }
@@ -852,27 +866,33 @@ std::vector<Thoth::MemoryRepository::WarmMemoryRecord> Memory::getRecentWarmMemo
 }
 
 std::vector<Thoth::MemoryRepository::WarmMemoryRecord> Memory::searchWarmMemory(
-    const std::vector<float>& queryEmbedding, int limit) const {
+    const std::vector<float>& queryEmbedding,
+    int limit,
+    const std::string& live_embedding_compat_id) const {
     std::shared_lock lock(mtx);
-    if (!repo || queryEmbedding.empty()) return {};
+    if (!repo || queryEmbedding.empty() || live_embedding_compat_id.empty()) return {};
     return repo->searchWarmMemoryByEmbedding(
         activeSessionId,
         Thoth::MemoryScope::SESSION,
         queryEmbedding,
         limit,
-        Thoth::MemoryConsolidation::kWarmMemoryEmbeddingVersion);
+        Thoth::MemoryConsolidation::kWarmMemoryEmbeddingVersion,
+        live_embedding_compat_id);
 }
 
 std::vector<Thoth::MemoryRepository::WarmMemoryRecord> Memory::searchWarmMemoryAllSessions(
-    const std::vector<float>& queryEmbedding, int limit) const {
+    const std::vector<float>& queryEmbedding,
+    int limit,
+    const std::string& live_embedding_compat_id) const {
     std::shared_lock lock(mtx);
-    if (!repo || queryEmbedding.empty()) return {};
+    if (!repo || queryEmbedding.empty() || live_embedding_compat_id.empty()) return {};
     return repo->searchWarmMemoryByEmbedding(
         "",
         Thoth::MemoryScope::SESSION,
         queryEmbedding,
         limit,
-        Thoth::MemoryConsolidation::kWarmMemoryEmbeddingVersion);
+        Thoth::MemoryConsolidation::kWarmMemoryEmbeddingVersion,
+        live_embedding_compat_id);
 }
 
 void Memory::markDirty() const {}
@@ -989,14 +1009,22 @@ std::optional<Memory::CognatePlanRecord> Memory::loadCognatePlan(const std::stri
 
 std::vector<Memory::PastPlanRecord> Memory::retrieveSimilarPlans(
     const std::vector<float>& target_embedding,
-    int limit) const {
+    int limit,
+    const std::string& live_embedding_compat_id) const {
     std::shared_lock lock(mtx);
-    if (!repo || target_embedding.empty() || limit <= 0) return {};
+    if (!repo || target_embedding.empty() || limit <= 0 || live_embedding_compat_id.empty()) {
+        return {};
+    }
 
     std::vector<std::pair<PastPlanRecord, float>> ranked;
 
     for (const auto& plan : repo->getAllPastPlans(2)) {
         if (plan.goal_embedding.empty()) continue;
+        if (plan.goal_embedding.size() != target_embedding.size()) continue;
+        if (!EmbeddingEngine::compatibilityIdsEqual(plan.embedding_compat_id,
+                                                    live_embedding_compat_id)) {
+            continue;
+        }
         if (plan.success_score < Thoth::PlanReuse::kMinSuccessScore) continue;
 
         float score = GragScorer::cosine_similarity(target_embedding, plan.goal_embedding);

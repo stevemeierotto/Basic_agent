@@ -117,11 +117,21 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
     }
 
     if (memory && engine) {
-        const std::vector<float> q_emb = engine->embed(query);
+        std::vector<float> q_emb = engine->embed(query);
+        // Reject External→TfIdf fallback query vectors before warm ranking.
+        if (!engine->acceptsStoredEmbedding(q_emb)) {
+            q_emb.clear();
+        }
+        const std::string live_pin =
+            q_emb.empty() ? std::string() : engine->makeCompatibilityId();
         const bool goalDirected = !activeGoal.empty() || !pId.empty();
-        const auto warmRows = goalDirected
-                                  ? memory->searchWarmMemoryAllSessions(q_emb, std::max(topK, 3))
-                                  : memory->searchWarmMemory(q_emb, std::max(topK, 3));
+        const auto warmRows = q_emb.empty()
+                                  ? std::vector<Thoth::MemoryRepository::WarmMemoryRecord>{}
+                                  : (goalDirected
+                                         ? memory->searchWarmMemoryAllSessions(
+                                               q_emb, std::max(topK, 3), live_pin)
+                                         : memory->searchWarmMemory(
+                                               q_emb, std::max(topK, 3), live_pin));
         float best_index_score = 0.0f;
         for (const auto& [chunk, score] : rag_results) {
             if (chunk.fileName.rfind("warm_memory:", 0) != 0) {

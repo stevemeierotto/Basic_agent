@@ -357,6 +357,30 @@ bool EmbeddingEngine::acceptsStoredEmbedding(const std::vector<float>& embedding
     return static_cast<int>(embedding.size()) == getDimension();
 }
 
+std::string EmbeddingEngine::makeCompatibilityId() const {
+    Method selected;
+    {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        selected = this->method;
+    }
+    const char* methodToken = "Unknown";
+    switch (selected) {
+        case Method::Simple: methodToken = "Simple"; break;
+        case Method::TfIdf: methodToken = "TfIdf"; break;
+        case Method::WordHash: methodToken = "WordHash"; break;
+        case Method::External: methodToken = "External"; break;
+    }
+    const std::string model =
+        (selected == Method::External) ? getModelName() : std::string(methodToken);
+    return std::string("ecid1|") + methodToken + "|" + std::to_string(getDimension()) + "|"
+        + std::to_string(getInternalVersion()) + "|" + std::to_string(model.size()) + "|"
+        + model;
+}
+
+bool EmbeddingEngine::compatibilityIdsEqual(const std::string& a, const std::string& b) {
+    return !a.empty() && a == b;
+}
+
 void EmbeddingEngine::setInferenceClientForTests(std::unique_ptr<Thoth::InferenceClient> client) {
     std::lock_guard<std::mutex> lock(engineMutex);
     inference_client_ = std::move(client);
