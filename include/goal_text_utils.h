@@ -10,12 +10,43 @@
 
 #include "json.hpp"
 #include "plan.h"
+#include "plan_reuse_config.h"
 #include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
 
 namespace Thoth {
+
+/**
+ * Retrieval-time lesson role for a stored trajectory, derived from mechanical
+ * success_score only. Does not encode verified diagnostic correctness.
+ */
+enum class TrajectoryLessonRole {
+    MechanicallySuccessfulAttempt,
+    MechanicallyUnsuccessfulCaution
+};
+
+/** Same floor as plan-reuse eligibility (PlanReuse::kMinSuccessScore). */
+inline TrajectoryLessonRole classifyTrajectoryLessonRole(float success_score) {
+    return success_score >= PlanReuse::kMinSuccessScore
+               ? TrajectoryLessonRole::MechanicallySuccessfulAttempt
+               : TrajectoryLessonRole::MechanicallyUnsuccessfulCaution;
+}
+
+inline const char* trajectoryLessonRoleName(TrajectoryLessonRole role) {
+    switch (role) {
+        case TrajectoryLessonRole::MechanicallySuccessfulAttempt:
+            return "mechanically_successful_attempt";
+        case TrajectoryLessonRole::MechanicallyUnsuccessfulCaution:
+            return "mechanically_unsuccessful_caution";
+    }
+    return "mechanically_unsuccessful_caution";
+}
+
+inline bool trajectoryLessonRoleIsCaution(TrajectoryLessonRole role) {
+    return role == TrajectoryLessonRole::MechanicallyUnsuccessfulCaution;
+}
 
 /** Splits user goal from ExecutiveController plan-reuse injection block. */
 inline std::pair<std::string, std::string> splitPlanReuseInjection(const std::string& goal) {
@@ -158,22 +189,97 @@ inline std::string extractPriorSynthesisExcerpt(const std::string& trajectory_js
 }
 
 /**
- * Legacy planner trajectory block (goal/case + mechanical Success only).
- * A nonempty standalone Problem: section is placed after the header and stored
- * success score so the existing front truncation keeps the case text.
- * Every other goal keeps the historical Goal-then-Success layout.
+ * Collect nonempty RecordedStep::error fields for caution presentation.
+ * Caps total length; empty when json is missing, malformed, or error-free.
  */
-inline std::string formatTrajectoryInjectionLegacy(const std::string& goal, float success_score) {
+inline std::string extractRecordedStepErrors(const std::string& trajectory_json,
+                                             std::size_t maxChars) {
+    if (trajectory_json.empty() || maxChars == 0) {
+        return "";
+    }
+    try {
+        const auto root = nlohmann::json::parse(trajectory_json);
+        if (!root.contains("steps") || !root["steps"].is_array()) {
+            return "";
+        }
+        std::ostringstream joined;
+        bool first = true;
+        for (const auto& step : root["steps"]) {
+            if (!step.is_object()) {
+                continue;
+            }
+            if (!step.contains("error") || !step["error"].is_string()) {
+                continue;
+            }
+            const std::string err = step["error"].get<std::string>();
+            if (err.empty()) {
+                continue;
+            }
+            if (!first) {
+                joined << "; ";
+            }
+            first = false;
+            const std::string id = step.value("step_id", "?");
+            joined << id << ": " << err;
+        }
+        if (first) {
+            return "";
+        }
+        return capInjectionText(joined.str(), maxChars);
+    } catch (...) {
+        return "";
+    }
+}
+
+inline const char* trajectoryLessonHeader(TrajectoryLessonRole role) {
+    switch (role) {
+        case TrajectoryLessonRole::MechanicallySuccessfulAttempt:
+            return "[PAST EXPERIENCE — MECHANICALLY SUCCESSFUL ATTEMPT]\n";
+        case TrajectoryLessonRole::MechanicallyUnsuccessfulCaution:
+            return "[PAST EXPERIENCE — CAUTION: MECHANICALLY UNSUCCESSFUL ATTEMPT]\n";
+    }
+    return "[PAST EXPERIENCE — CAUTION: MECHANICALLY UNSUCCESSFUL ATTEMPT]\n";
+}
+
+inline void appendTrajectoryLessonScoreLines(std::ostringstream& oss,
+                                             float success_score,
+                                             const std::string& recorded_errors) {
+    const TrajectoryLessonRole role = classifyTrajectoryLessonRole(success_score);
+    if (role == TrajectoryLessonRole::MechanicallySuccessfulAttempt) {
+        oss << "  Mechanical success: " << success_score
+            << " (plan execution completed; not proof of diagnostic correctness)\n";
+    } else {
+        oss << "  Mechanical success: " << success_score
+            << " (plan execution did not complete successfully; not proof the approach "
+               "was technically wrong)\n";
+    }
+    oss << "  Verified diagnostic outcome: not recorded\n";
+    if (trajectoryLessonRoleIsCaution(role) && !recorded_errors.empty()) {
+        oss << "  Recorded step errors: " << recorded_errors << "\n";
+    }
+}
+
+/**
+ * Planner trajectory block without prior synthesis.
+ * Classifies by mechanical success_score. A nonempty standalone Problem: section
+ * is placed after score lines so front truncation keeps classification labels.
+ * Every other goal keeps Goal-then-score layout. Optional recorded_errors appear
+ * only on caution (mechanically unsuccessful) trajectories.
+ */
+inline std::string formatTrajectoryInjectionLegacy(const std::string& goal,
+                                                   float success_score,
+                                                   const std::string& recorded_errors = "") {
+    const TrajectoryLessonRole role = classifyTrajectoryLessonRole(success_score);
     const std::string cleaned = cleanGoalForStorage(goal);
     std::ostringstream oss;
-    oss << "[PAST EXPERIENCE — RELEVANT TRAJECTORY]\n";
+    oss << trajectoryLessonHeader(role);
     const std::optional<std::string> problem = standaloneProblemSection(cleaned);
     if (problem.has_value()) {
-        oss << "  Success: " << success_score << "\n";
+        appendTrajectoryLessonScoreLines(oss, success_score, recorded_errors);
         oss << "- Case: " << *problem << "\n";
     } else {
         oss << "- Goal: " << cleaned << "\n";
-        oss << "  Success: " << success_score << "\n";
+        appendTrajectoryLessonScoreLines(oss, success_score, recorded_errors);
     }
     return oss.str();
 }
@@ -181,35 +287,40 @@ inline std::string formatTrajectoryInjectionLegacy(const std::string& goal, floa
 /**
  * Planner trajectory block.
  * When include_prior_synthesis is true and trajectory_json yields an excerpt,
- * appends labeled prior unverified synthesis text. Otherwise preserves legacy
- * formatting (mechanical Success only).
+ * appends labeled prior unverified synthesis text. Otherwise uses the classified
+ * legacy layout (mechanical success or caution). Recorded step errors surface
+ * on caution trajectories when present in trajectory_json.
  */
 inline std::string formatTrajectoryInjection(const std::string& goal,
                                              float success_score,
                                              const std::string& trajectory_json,
                                              bool include_prior_synthesis,
                                              std::size_t maxSynthesisChars) {
+    constexpr std::size_t kMaxRecordedErrorChars = 256;
+    const std::string recorded_errors =
+        extractRecordedStepErrors(trajectory_json, kMaxRecordedErrorChars);
+
     if (!include_prior_synthesis) {
-        return formatTrajectoryInjectionLegacy(goal, success_score);
+        return formatTrajectoryInjectionLegacy(goal, success_score, recorded_errors);
     }
     const std::string excerpt =
         extractPriorSynthesisExcerpt(trajectory_json, maxSynthesisChars);
     if (excerpt.empty()) {
-        return formatTrajectoryInjectionLegacy(goal, success_score);
+        return formatTrajectoryInjectionLegacy(goal, success_score, recorded_errors);
     }
 
+    const TrajectoryLessonRole role = classifyTrajectoryLessonRole(success_score);
     const std::string cleaned = cleanGoalForStorage(goal);
     std::ostringstream oss;
-    oss << "[PAST EXPERIENCE — RELEVANT TRAJECTORY]\n";
+    oss << trajectoryLessonHeader(role);
     const std::optional<std::string> problem = standaloneProblemSection(cleaned);
     if (problem.has_value()) {
+        appendTrajectoryLessonScoreLines(oss, success_score, recorded_errors);
         oss << "- Case: " << *problem << "\n";
     } else {
         oss << "- Goal: " << cleaned << "\n";
+        appendTrajectoryLessonScoreLines(oss, success_score, recorded_errors);
     }
-    oss << "  Mechanical success: " << success_score
-        << " (plan execution completion; not diagnostic verification)\n";
-    oss << "  Verified diagnostic outcome: not recorded\n";
     oss << "  Prior synthesis (unverified experience, excerpt): " << excerpt << "\n";
     return oss.str();
 }

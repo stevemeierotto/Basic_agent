@@ -325,6 +325,7 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
                       .size()
                 : 0;
 
+            const auto lesson_role = Thoth::classifyTrajectoryLessonRole(t.success_score);
             StructuredLogger::instance().log(LogLevel::Info, "planner", "TRAJECTORY_INJECTION",
                 "Injected scored trajectory into planner prompt",
                 {{"goal", prompt_goal},
@@ -332,6 +333,8 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
                  {"trajectory_id", t.trajectory_id},
                  {"plan_origin", Thoth::normalizePlanOrigin(t.plan_origin)},
                  {"learning_eligible", true},
+                 {"lesson_role", Thoth::trajectoryLessonRoleName(lesson_role)},
+                 {"success_score", t.success_score},
                  {"unboosted_similarity", unboosted_similarity},
                  {"synthesis_included", synthesis_included},
                  {"synthesis_excerpt_chars", synthesis_excerpt_chars},
