@@ -31,11 +31,22 @@ public:
     int getDimension() const;
     int getInternalVersion() const { return 2; } // Increment when schema changes
 
+    /**
+     * True when embedding is non-empty and matches getDimension() for this engine.
+     * Use before persisting vectors from an External engine so TfIdf fallback
+     * (10k) cannot be stored as if it were a valid External embedding (768).
+     * Intentional Method::TfIdf engines accept 10000-d vectors.
+     */
+    bool acceptsStoredEmbedding(const std::vector<float>& embedding) const;
+
     // Create embedding vector for text
     std::vector<float> embed(const std::string& text);
 
     // Create embedding vectors for multiple texts (Phase 2.3)
     std::vector<std::vector<float>> embedBatch(const std::vector<std::string>& texts);
+
+    /** Test-only: inject InferenceClient (mirrors LLMInterface). */
+    void setInferenceClientForTests(std::unique_ptr<Thoth::InferenceClient> client);
 
     // Save/load engine state (method + TF-IDF vocab/stats)
     bool saveState(const std::string& filepath) const;

@@ -2677,6 +2677,11 @@ void ExecutiveController::update_goal_embedding_unlocked(const std::string& goal
         
         std::string goal_str = structured_goal.dump();
         goal_embedding_ = rag_->engine->embed(goal_str);
+        // Drop TfIdf / wrong-dim fallbacks so they are never treated as valid
+        // External vectors for live retrieval or EGAR persistence.
+        if (!rag_->engine->acceptsStoredEmbedding(goal_embedding_)) {
+            goal_embedding_.clear();
+        }
         
         if (goal_embedding_.empty()) {
             emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "goal"}, {"input", goal_str}});
@@ -2704,6 +2709,9 @@ void ExecutiveController::update_current_embedding_unlocked() {
 
     const std::string state_str = state.dump();
     current_embedding_ = rag_->engine->embed(state_str);
+    if (!rag_->engine->acceptsStoredEmbedding(current_embedding_)) {
+        current_embedding_.clear();
+    }
 
     if (current_embedding_.empty()) {
         emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "state"}, {"input", state_str}});
@@ -2741,6 +2749,12 @@ void ExecutiveController::refresh_goal_state_embeddings_unlocked() {
 
     goal_embedding_ = batch[0];
     current_embedding_ = batch[1];
+    if (!rag_->engine->acceptsStoredEmbedding(goal_embedding_)) {
+        goal_embedding_.clear();
+    }
+    if (!rag_->engine->acceptsStoredEmbedding(current_embedding_)) {
+        current_embedding_.clear();
+    }
 
     if (goal_embedding_.empty()) {
         emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "goal"}, {"input", goal_str}});
@@ -2869,6 +2883,19 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
     record.failure_count = 0;
     for (const auto& step : current_plan_.steps) {
         record.failure_count += step.retry_count;
+    }
+    // Persist goal/trajectory text even when embedding is invalid, but never
+    // write a wrong-dimension vector that would pollute EGAR retrieval.
+    if (rag_ && rag_->engine) {
+        if (!rag_->engine->acceptsStoredEmbedding(goal_embedding_)) {
+            goal_embedding_.clear();
+        }
+        if (!rag_->engine->acceptsStoredEmbedding(current_trajectory_.embedding)) {
+            current_trajectory_.embedding.clear();
+        }
+    } else {
+        goal_embedding_.clear();
+        current_trajectory_.embedding.clear();
     }
     record.goal_embedding = goal_embedding_;
     record.plan_origin = Thoth::normalizePlanOrigin(current_plan_.plan_origin);

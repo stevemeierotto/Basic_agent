@@ -116,8 +116,13 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
         client = inference_client_.get();
         model = getModelName();
     } catch (const std::exception& e) {
-        std::cerr << "[EmbeddingEngine] Inference client unavailable: " << e.what()
-                  << ". Falling back to local TfIdf.\n";
+        std::cerr << "[EmbeddingEngine] Inference client unavailable: " << e.what() << '\n';
+        if (embedStrictModeEnabled()) {
+            throw std::runtime_error(
+                std::string("External embedding client unavailable (THOTH_EMBED_STRICT=1): ")
+                + e.what());
+        }
+        std::cerr << "[EmbeddingEngine] Falling back to local TfIdf.\n";
         std::vector<std::vector<float>> finalResults;
         for (const auto& t : texts) {
             finalResults.push_back(normalizeVector(embedTfIdf(t)));
@@ -126,7 +131,12 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
     }
 
     if (!client) {
-        std::cerr << "[EmbeddingEngine] Inference service unreachable. Falling back to local TfIdf.\n";
+        std::cerr << "[EmbeddingEngine] Inference service unreachable.\n";
+        if (embedStrictModeEnabled()) {
+            throw std::runtime_error(
+                "External embedding client unreachable (THOTH_EMBED_STRICT=1)");
+        }
+        std::cerr << "[EmbeddingEngine] Falling back to local TfIdf.\n";
         std::vector<std::vector<float>> finalResults;
         for (const auto& t : texts) {
             finalResults.push_back(normalizeVector(embedTfIdf(t)));
@@ -138,6 +148,7 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
 
     const size_t MAX_BATCH_SIZE = 10;
     const size_t MAX_CHAR_LIMIT = 8000;
+    const int expected_dim = getDimension();
 
     for (size_t i = 0; i < texts.size(); i += MAX_BATCH_SIZE) {
         if (selected != Method::External) break;
@@ -159,6 +170,20 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
         const auto embedded = client->embed(request);
         if (embedded.ok && embedded.embeddings.size() == microBatch.size()) {
             for (const auto& vec : embedded.embeddings) {
+                if (static_cast<int>(vec.size()) != expected_dim) {
+                    logEmbedFailure(client,
+                                    "dimension_mismatch",
+                                    "got " + std::to_string(vec.size()) + " expected "
+                                        + std::to_string(expected_dim));
+                    if (embedStrictModeEnabled()) {
+                        throw std::runtime_error(
+                            "External embedding dimension mismatch (THOTH_EMBED_STRICT=1)");
+                    }
+                    // Non-strict: do not substitute TfIdf here — empty so callers
+                    // cannot treat a wrong-size vector as a valid External embedding.
+                    finalResults.emplace_back();
+                    continue;
+                }
                 finalResults.push_back(normalizeVector(vec));
             }
             continue;
@@ -168,10 +193,11 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
         if (!embedded.error.empty()) {
             std::cerr << ": " << embedded.error;
         }
-        std::cerr << ". Falling back micro-batch items to TfIdf.\n";
+        std::cerr << '\n';
         if (embedStrictModeEnabled()) {
             throw std::runtime_error("External embedding failed (THOTH_EMBED_STRICT=1)");
         }
+        std::cerr << "[EmbeddingEngine] Falling back micro-batch items to TfIdf.\n";
         for (const auto& text : microBatch) {
             finalResults.push_back(normalizeVector(embedTfIdf(text)));
         }
@@ -322,6 +348,18 @@ std::string EmbeddingEngine::getModelName() const {
 int EmbeddingEngine::getDimension() const {
     if (method == Method::External) return 768;
     return VOCAB_SIZE;
+}
+
+bool EmbeddingEngine::acceptsStoredEmbedding(const std::vector<float>& embedding) const {
+    if (embedding.empty()) {
+        return false;
+    }
+    return static_cast<int>(embedding.size()) == getDimension();
+}
+
+void EmbeddingEngine::setInferenceClientForTests(std::unique_ptr<Thoth::InferenceClient> client) {
+    std::lock_guard<std::mutex> lock(engineMutex);
+    inference_client_ = std::move(client);
 }
 
 bool EmbeddingEngine::saveState(const std::string& path) const {

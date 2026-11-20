@@ -987,6 +987,12 @@ void IndexManager::indexFile(const std::string& filePath) {
                 throw std::runtime_error("alp_test_embed_fail");
             }
             fallbackChunk.embedding = engine->embed(fallbackChunk.code);
+            // Reject empty / wrong-dimension vectors (e.g. External engine with
+            // non-strict TfIdf fallback) so they are not stored as valid
+            // External embeddings. Keyword signal may still keep the chunk.
+            if (!engine->acceptsStoredEmbedding(fallbackChunk.embedding)) {
+                fallbackChunk.embedding.clear();
+            }
             if (localTfIdfEngine) {
                 auto tfidf = localTfIdfEngine->embed(fallbackChunk.code);
                 float sum = 0;
@@ -1041,6 +1047,11 @@ void IndexManager::indexFile(const std::string& filePath) {
                         chunkRef.embedding = embeddings[j];
                     } else {
                         chunkRef.embedding = engine->embed(chunkRef.code);
+                    }
+                    // Do not persist empty or wrong-dimension vectors as valid
+                    // External embeddings (non-strict TfIdf fallback is 10k).
+                    if (!engine->acceptsStoredEmbedding(chunkRef.embedding)) {
+                        chunkRef.embedding.clear();
                     }
 
                     std::error_code ec_m;
