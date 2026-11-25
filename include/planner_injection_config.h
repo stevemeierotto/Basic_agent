@@ -19,18 +19,23 @@ namespace PlannerInjection {
 /** Guaranteed (never truncated) section budgets. */
 inline constexpr std::size_t kMaxRulesChars = 4096;
 inline constexpr std::size_t kMaxSchemaChars = 2048;
-inline constexpr std::size_t kMaxGoalChars = 1024;
+/** Goal line capacity (marked truncation). Raised for Anubis reflection/long goals. */
+inline constexpr std::size_t kMaxGoalChars = 2048;
 
 /** Optional experience slots — dropped entirely when over total budget. */
 inline constexpr std::size_t kMaxPlanReuseChars = 1024;
-inline constexpr std::size_t kMaxStrategyContextChars = 512;
+/**
+ * Strategy hint slot (marked truncation). Raised for richer future strategy text;
+ * selection/promotion rules are unchanged.
+ */
+inline constexpr std::size_t kMaxStrategyContextChars = 2048;
 /**
  * Combined trajectory + plan-reuse section cap applied in buildPlanPrompt.
  * Application character budget (not model n_ctx). Sized so a full prior-synthesis
  * excerpt (kMaxPriorSynthesisChars) plus headers/labels can pass through before
  * assemblePlannerPrompt applies the total prompt remaining-budget gate.
  * Validated against assemblePlannerPrompt: total budget is at least
- * kMinPlanPromptBudget (8192); core Rules/Schema/Goal are never truncated.
+ * kMinPlanPromptBudget (16384); core Rules/Schema/Goal are never truncated.
  */
 inline constexpr std::size_t kMaxTrajectoryChars = 5120;
 /**
@@ -41,8 +46,8 @@ inline constexpr std::size_t kMaxTrajectoryChars = 5120;
  */
 inline constexpr std::size_t kMaxPriorSynthesisChars = 4096;
 
-/** Minimum total planner prompt budget (chars). */
-inline constexpr std::size_t kMinPlanPromptBudget = 8192;
+/** Minimum total planner prompt budget (chars). Anubis floor (was Apollo-era 8192). */
+inline constexpr std::size_t kMinPlanPromptBudget = 16384;
 
 /** Minimum cosine similarity to inject a promoted strategy (description embedding). */
 inline constexpr float kMinStrategySimilarity = 0.40f;
