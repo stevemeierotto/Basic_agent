@@ -384,12 +384,44 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
             {"plan_reuse_bytes", prompt_metrics.plan_reuse_bytes},
             {"total_bytes", prompt_metrics.total_bytes},
             {"experience_dropped", prompt_metrics.experience_dropped},
+            {"rules_soft_threshold_exceeded", prompt_metrics.rules_soft_threshold_exceeded},
+            {"schema_soft_threshold_exceeded", prompt_metrics.schema_soft_threshold_exceeded},
+            {"core_exceeds_budget", prompt_metrics.core_exceeds_budget},
             {"strategy_injection", strategy_injected},
             {"strategy_similarity", strategy_similarity},
             {"trajectory_injection", trajectory_count > 0},
             {"trajectory_count", trajectory_count},
             {"plan_reuse_in_goal", plan_reuse_in_goal},
         });
+
+    if (prompt_metrics.core_exceeds_budget) {
+        bool fallback_used = false;
+        StructuredLogger::instance().log(
+            LogLevel::Warn,
+            "planner",
+            "PLANNER_CORE_EXCEEDS_BUDGET",
+            "Planner core Rules/Schema/Goal exceed application budget; skipping LLM and using fallback plan",
+            {{"goal", prompt_goal},
+             {"rules_bytes", prompt_metrics.rules_bytes},
+             {"schema_bytes", prompt_metrics.schema_bytes},
+             {"goal_bytes", prompt_metrics.goal_bytes},
+             {"total_bytes", prompt_metrics.total_bytes},
+             {"experience_dropped", prompt_metrics.experience_dropped},
+             {"core_exceeds_budget", true}});
+        plan = finalizePlanOrFallback(plan.plan_id, prompt_goal, std::nullopt, fallback_used);
+        StructuredLogger::instance().log(
+            LogLevel::Info,
+            "planner",
+            "plan_fallback_used",
+            "Used programmatic RETRIEVAL→LLM fallback plan after core budget overflow",
+            {{"plan_id", plan.plan_id},
+             {"step_count", plan.steps.size()},
+             {"fallback_used", fallback_used},
+             {"plan_origin", plan.plan_origin},
+             {"core_exceeds_budget", true}});
+        save_plan(plan);
+        return plan;
+    }
 
     Thoth::GenerationCallContext call = Thoth::GenerationCallScope::current();
     call.call_type = "plan";
@@ -492,7 +524,36 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
             {"schema_bytes", prompt_metrics.schema_bytes},
             {"goal_bytes", prompt_metrics.goal_bytes},
             {"total_bytes", prompt_metrics.total_bytes},
+            {"rules_soft_threshold_exceeded", prompt_metrics.rules_soft_threshold_exceeded},
+            {"schema_soft_threshold_exceeded", prompt_metrics.schema_soft_threshold_exceeded},
+            {"core_exceeds_budget", prompt_metrics.core_exceeds_budget},
+            {"experience_dropped", prompt_metrics.experience_dropped},
         });
+
+    if (prompt_metrics.core_exceeds_budget) {
+        StructuredLogger::instance().log(
+            LogLevel::Warn,
+            "planner",
+            "PLANNER_CORE_EXCEEDS_BUDGET",
+            "Revision core exceeds application budget; skipping LLM and keeping existing plan",
+            {{"plan_id", existing_plan.plan_id},
+             {"rules_bytes", prompt_metrics.rules_bytes},
+             {"schema_bytes", prompt_metrics.schema_bytes},
+             {"goal_bytes", prompt_metrics.goal_bytes},
+             {"total_bytes", prompt_metrics.total_bytes},
+             {"core_exceeds_budget", true}});
+        StructuredLogger::instance().log(
+            LogLevel::Warn,
+            "planner",
+            "revision_fallback_kept",
+            "Revision skipped due to core budget overflow; keeping existing plan",
+            {{"plan_id", existing_plan.plan_id},
+             {"reason", "core_exceeds_budget"},
+             {"core_exceeds_budget", true}});
+        Plan revised = existing_plan;
+        revised.updated_at_ms = nowMs();
+        return revised;
+    }
 
     Thoth::GenerationCallContext call = Thoth::GenerationCallScope::current();
     call.call_type = "revision";

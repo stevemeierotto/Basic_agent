@@ -16,7 +16,12 @@ namespace Thoth {
 
 namespace PlannerInjection {
 
-/** Guaranteed (never truncated) section budgets. */
+/**
+ * Soft authoring thresholds for Rules/Schema (not truncation boundaries).
+ * Oversized custom templates stay intact; metrics/logs flag the exceedance.
+ * If assembled core (Rules+Schema+Goal) exceeds the planner budget, the planner
+ * fail-closes to the programmatic fallback instead of calling the LLM.
+ */
 inline constexpr std::size_t kMaxRulesChars = 4096;
 inline constexpr std::size_t kMaxSchemaChars = 2048;
 /** Goal line capacity (marked truncation). Raised for Anubis reflection/long goals. */
@@ -66,6 +71,10 @@ struct PlannerPromptMetrics {
     std::size_t plan_reuse_bytes = 0;
     std::size_t total_bytes = 0;
     bool experience_dropped = false;
+    bool rules_soft_threshold_exceeded = false;
+    bool schema_soft_threshold_exceeded = false;
+    /** True when Rules+Schema+Goal blocks alone exceed the assembly budget. */
+    bool core_exceeds_budget = false;
 };
 
 } // namespace Thoth

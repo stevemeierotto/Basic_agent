@@ -3,6 +3,7 @@
 #include "../include/planner_injection_config.h"
 #include "../include/goal_text_utils.h"
 #include "../include/chat_prompt_config.h"
+#include "../include/logger.h"
 #include "file_handler.h"
 #include <algorithm>
 #include <sstream>
@@ -63,13 +64,6 @@ std::string extractSection(const std::string& text, const std::string& startMark
     return text.substr(contentStart, end - contentStart);
 }
 
-std::string capCoreSection(const std::string& section, std::size_t maxChars) {
-    if (section.size() <= maxChars) {
-        return section;
-    }
-    return section.substr(0, maxChars);
-}
-
 std::string assemblePlannerPrompt(const std::string& rules,
                                    const std::string& schema,
                                    const std::string& goalBlock,
@@ -92,7 +86,9 @@ std::string assemblePlannerPrompt(const std::string& rules,
     }
 
     const std::size_t coreBytes = rulesBlock.size() + 2 + schemaBlock.size() + 2 + goalBlock.size() + 2;
-    const std::size_t experienceBudget = coreBytes >= totalBudget ? 0 : (totalBudget - coreBytes);
+    const bool coreExceedsBudget = coreBytes > totalBudget;
+    const std::size_t experienceBudget =
+        (coreExceedsBudget || coreBytes >= totalBudget) ? 0 : (totalBudget - coreBytes);
     std::string experienceBlock = experience.str();
     bool experienceDropped = false;
     if (experienceBudget == 0 && !experienceBlock.empty()) {
@@ -102,6 +98,7 @@ std::string assemblePlannerPrompt(const std::string& rules,
         experienceBlock = Thoth::capInjectionText(experienceBlock, experienceBudget);
     }
 
+    // Rules/Schema/Goal are never truncated here — even when core exceeds budget.
     std::ostringstream prompt;
     prompt << rulesBlock << "\n\n" << schemaBlock << "\n\n" << goalBlock;
     if (!experienceBlock.empty()) {
@@ -117,9 +114,39 @@ std::string assemblePlannerPrompt(const std::string& rules,
         metrics->plan_reuse_bytes = 0;
         metrics->total_bytes = prompt.str().size();
         metrics->experience_dropped = experienceDropped;
+        metrics->core_exceeds_budget = coreExceedsBudget;
     }
 
     return prompt.str();
+}
+
+void applyRulesSchemaSoftThresholds(const std::string& rules,
+                                    const std::string& schema,
+                                    Thoth::PlannerPromptMetrics* metrics) {
+    const bool rulesOver = rules.size() > Thoth::PlannerInjection::kMaxRulesChars;
+    const bool schemaOver = schema.size() > Thoth::PlannerInjection::kMaxSchemaChars;
+    if (metrics) {
+        metrics->rules_soft_threshold_exceeded = rulesOver;
+        metrics->schema_soft_threshold_exceeded = schemaOver;
+    }
+    if (rulesOver) {
+        StructuredLogger::instance().log(
+            LogLevel::Warn,
+            "planner",
+            "PLANNER_RULES_SOFT_THRESHOLD",
+            "Planner Rules exceed soft authoring threshold; keeping full section",
+            {{"rules_chars", rules.size()},
+             {"soft_threshold", Thoth::PlannerInjection::kMaxRulesChars}});
+    }
+    if (schemaOver) {
+        StructuredLogger::instance().log(
+            LogLevel::Warn,
+            "planner",
+            "PLANNER_SCHEMA_SOFT_THRESHOLD",
+            "Planner Schema exceed soft authoring threshold; keeping full section",
+            {{"schema_chars", schema.size()},
+             {"soft_threshold", Thoth::PlannerInjection::kMaxSchemaChars}});
+    }
 }
 
 } // namespace
@@ -487,8 +514,7 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
         schema = extractSection(kDefaultPlanGenerationTemplate, "Schema:\n", "Goal:");
     }
 
-    rules = capCoreSection(rules, Thoth::PlannerInjection::kMaxRulesChars);
-    schema = capCoreSection(schema, Thoth::PlannerInjection::kMaxSchemaChars);
+    applyRulesSchemaSoftThresholds(rules, schema, metrics);
 
     const std::string cappedGoal = Thoth::capInjectionText(goal, Thoth::PlannerInjection::kMaxGoalChars);
     const std::string goalBlock = "Goal: " + cappedGoal;
@@ -517,8 +543,7 @@ std::string PromptFactory::buildRevisionPrompt(const std::string& goal,
         schema = extractSection(kDefaultPlanRevisionTemplate, "Schema:\n", "Goal:");
     }
 
-    rules = capCoreSection(rules, Thoth::PlannerInjection::kMaxRulesChars);
-    schema = capCoreSection(schema, Thoth::PlannerInjection::kMaxSchemaChars);
+    applyRulesSchemaSoftThresholds(rules, schema, metrics);
 
     const std::string cappedGoal = Thoth::capInjectionText(goal, Thoth::PlannerInjection::kMaxGoalChars);
     std::ostringstream goalBlock;
