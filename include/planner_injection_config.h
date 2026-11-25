@@ -26,13 +26,20 @@ inline constexpr std::size_t kMaxPlanReuseChars = 1024;
 inline constexpr std::size_t kMaxStrategyContextChars = 512;
 /**
  * Combined trajectory + plan-reuse section cap applied in buildPlanPrompt.
+ * Application character budget (not model n_ctx). Sized so a full prior-synthesis
+ * excerpt (kMaxPriorSynthesisChars) plus headers/labels can pass through before
+ * assemblePlannerPrompt applies the total prompt remaining-budget gate.
  * Validated against assemblePlannerPrompt: total budget is at least
- * kMinPlanPromptBudget (8192), core Rules/Schema/Goal are never truncated, and
- * leftover experience budget under typical planner prompts exceeds 1536.
+ * kMinPlanPromptBudget (8192); core Rules/Schema/Goal are never truncated.
  */
-inline constexpr std::size_t kMaxTrajectoryChars = 1536;
-/** Max characters taken from a stored LLM step result.data.response. */
-inline constexpr std::size_t kMaxPriorSynthesisChars = 768;
+inline constexpr std::size_t kMaxTrajectoryChars = 5120;
+/**
+ * Max characters taken from a stored LLM step result.data.response.
+ * Application character budget (not model n_ctx). Raised from Apollo-era 768 so
+ * typical diagnostic syntheses (~2–3k chars) are not front-truncated; synthesis
+ * path still competes for remaining synthesis_max_context_chars.
+ */
+inline constexpr std::size_t kMaxPriorSynthesisChars = 4096;
 
 /** Minimum total planner prompt budget (chars). */
 inline constexpr std::size_t kMinPlanPromptBudget = 8192;
