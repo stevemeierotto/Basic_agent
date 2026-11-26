@@ -1,4 +1,5 @@
 #include "../include/config.h"
+#include "../include/chat_prompt_config.h"
 #include "../include/memory_pruning_config.h"
 #include "../include/plan_reuse_config.h"
 #include "../include/runtime_latency_config.h"
@@ -14,6 +15,8 @@ Config::Config()
     : temperature(0.7),
       top_p(1.0),
       max_tokens(512),
+      chat_max_context_chars(
+          static_cast<int>(Thoth::ChatPrompt::kDefaultChatMaxContextChars)),
       max_results(5),
       similarity_threshold(0.7),
       similarity_metric("cosine"),
@@ -81,6 +84,9 @@ bool Config::loadFromJson(const std::string& path) {
     if (j.contains("temperature")) temperature = j["temperature"];
     if (j.contains("top_p")) top_p = j["top_p"];
     if (j.contains("max_tokens")) max_tokens = j["max_tokens"];
+    if (j.contains("chat_max_context_chars")) {
+        chat_max_context_chars = j["chat_max_context_chars"];
+    }
     if (j.contains("verbosity")) verbosity = j["verbosity"];
     if (j.contains("max_retries")) max_retries = j["max_retries"];
     if (j.contains("grag_directional")) grag_directional = j["grag_directional"];
@@ -157,6 +163,7 @@ bool Config::saveToJson(const std::string& path) const {
     j["temperature"] = temperature;
     j["top_p"] = top_p;
     j["max_tokens"] = max_tokens;
+    j["chat_max_context_chars"] = chat_max_context_chars;
     j["max_results"] = max_results;
     j["similarity_threshold"] = similarity_threshold;
     j["similarity_metric"] = similarity_metric;
@@ -245,6 +252,7 @@ std::string Config::get(const std::string& key) const {
     if (key == "temperature") return std::to_string(temperature);
     if (key == "top_p") return std::to_string(top_p);
     if (key == "max_tokens") return std::to_string(max_tokens);
+    if (key == "chat_max_context_chars") return std::to_string(chat_max_context_chars);
     if (key == "max_results") return std::to_string(max_results);
     if (key == "similarity_threshold") return std::to_string(similarity_threshold);
     if (key == "similarity_metric") return similarity_metric;
@@ -279,6 +287,7 @@ bool Config::set(const std::string& key, const std::string& value) {
         if (key == "temperature") temperature = std::stod(value);
         else if (key == "top_p") top_p = std::stod(value);
         else if (key == "max_tokens") max_tokens = std::stoi(value);
+        else if (key == "chat_max_context_chars") chat_max_context_chars = std::stoi(value);
         else if (key == "max_results") max_results = std::stoi(value);
         else if (key == "similarity_threshold") similarity_threshold = std::stod(value);
         else if (key == "similarity_metric") similarity_metric = value;
@@ -317,6 +326,7 @@ void Config::printConfig() const {
     std::cout << "temperature         : " << temperature << "\n";
     std::cout << "top_p               : " << top_p << "\n";
     std::cout << "max_tokens          : " << max_tokens << "\n";
+    std::cout << "chat_max_context_chars: " << chat_max_context_chars << "\n";
     std::cout << "max_results         : " << max_results << "\n";
     std::cout << "similarity_threshold: " << similarity_threshold << "\n";
     std::cout << "similarity_metric   : " << similarity_metric << "\n";

@@ -349,9 +349,17 @@ void CommandProcessor::syncPromptConfig() {
         if (!config) return;
         auto pCfg = promptFactory.getConfig();
         pCfg.enableTools = config->enable_tools;
-        pCfg.maxContextLength = static_cast<size_t>(config->max_tokens * 4);
+        // Chat prompt budget is independent of generation max_tokens.
+        const int chatChars = config->chat_max_context_chars > 0
+            ? config->chat_max_context_chars
+            : static_cast<int>(Thoth::ChatPrompt::kDefaultChatMaxContextChars);
+        pCfg.maxContextLength = static_cast<size_t>(chatChars);
         promptFactory.setConfig(pCfg);
     } catch (...) {}
+}
+
+size_t CommandProcessor::promptMaxContextLengthForTest() const {
+    return promptFactory.getConfig().maxContextLength;
 }
 
 bool CommandProcessor::hasDangerousArgPattern(const std::string& args) const {

@@ -59,6 +59,12 @@ inline constexpr const char* kUserQueryHeader = "[User Query]\n";
 
 inline constexpr std::size_t kMaxSystemPromptChars = 1024;
 
+/**
+ * Default chat application prompt budget (characters), independent of generation
+ * max_tokens. Synced onto PromptFactory::PromptConfig::maxContextLength.
+ */
+inline constexpr std::size_t kDefaultChatMaxContextChars = 16384;
+
 /** Plan M G3 — explicit chat-path generation ceiling (matches Config::max_tokens default). */
 inline constexpr int kChatMaxTokens = 512;
 

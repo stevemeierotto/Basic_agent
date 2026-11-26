@@ -20,7 +20,8 @@ class PromptFactory {
 public:
     struct PromptConfig {
         size_t maxRecentMessages = 5;
-        size_t maxContextLength = 4000;
+        /** Chat application budget; default matches ChatPrompt::kDefaultChatMaxContextChars. */
+        size_t maxContextLength = 16384;
         bool includeTimestamps = false;
         bool includeRoleLabels = true;
         std::string systemPrompt =

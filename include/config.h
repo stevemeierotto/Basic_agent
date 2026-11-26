@@ -11,6 +11,11 @@ public:
     double top_p = 1.0;
     
     int max_tokens = 512;
+    /**
+     * Chat prompt assembly budget (characters). Independent of max_tokens /
+     * generation ceiling. Default 16384 — see ChatPrompt::kDefaultChatMaxContextChars.
+     */
+    int chat_max_context_chars = 16384;
     int max_results = 5;
     double similarity_threshold =0.6;
     std::string similarity_metric = "cosine";  // "cosine", "dot", "euclidean", "jaccard"

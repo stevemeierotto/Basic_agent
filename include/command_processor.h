@@ -65,6 +65,9 @@ public:
     static void resetProcessToolCallProbeForTest();
     static int processToolCallProbeCountForTest();
 
+    /** Phase 6 — test probe: PromptFactory maxContextLength after syncPromptConfig. */
+    size_t promptMaxContextLengthForTest() const;
+
 private:
     std::string session_id;
     static constexpr size_t DEFAULT_MAX_QUERY_LENGTH = 10000;
