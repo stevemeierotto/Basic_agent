@@ -22,6 +22,7 @@
 #include "../include/goal_text_utils.h"
 #include "../include/fixed_evidence_containment.h"
 #include "../include/alp_sha256.h"
+#include "../include/experience_capture.h"
 #include "../include/grag_diagnostics.h"
 #include "../include/memory.h"
 #include "../include/step_metrics_repository.h"
@@ -192,12 +193,16 @@ bool priorRetrievalContainsToken(const std::vector<PriorStepContext>& priorSteps
 std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorSteps,
                                   std::size_t maxChars,
                                   bool* truncatedOut,
-                                  std::vector<std::string>* includedContentSha256Out) {
+                                  std::vector<std::string>* includedContentSha256Out,
+                                  nlohmann::json* includedEvidenceOut) {
     if (truncatedOut) {
         *truncatedOut = false;
     }
     if (includedContentSha256Out) {
         includedContentSha256Out->clear();
+    }
+    if (includedEvidenceOut) {
+        *includedEvidenceOut = nlohmann::json::array();
     }
     std::ostringstream oss;
     std::size_t used = 0;
@@ -212,7 +217,9 @@ std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorStep
         if (!data.contains("chunks") || !data["chunks"].is_array()) {
             continue;
         }
-        for (const auto& chunk : data["chunks"]) {
+        const auto& chunks = data["chunks"];
+        for (std::size_t chunk_index = 0; chunk_index < chunks.size(); ++chunk_index) {
+            const auto& chunk = chunks[chunk_index];
             if (!chunk.is_object()) {
                 continue;
             }
@@ -236,8 +243,13 @@ std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorStep
             oss << piece;
             used += piece.size();
             // Observation only: same inclusion decision as the prompt text above.
+            const std::string content_sha = Thoth::sha256Hex(content);
             if (includedContentSha256Out) {
-                includedContentSha256Out->push_back(Thoth::sha256Hex(content));
+                includedContentSha256Out->push_back(content_sha);
+            }
+            if (includedEvidenceOut) {
+                includedEvidenceOut->push_back(Thoth::ExperienceCapture::makeIncludedEvidenceRef(
+                    prior.step_id, content_sha, file, static_cast<int>(chunk_index)));
             }
         }
     }
@@ -248,7 +260,8 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
                                     const StepExecutionContext& context,
                                     Config* config,
                                     bool* contextTruncatedOut,
-                                    std::vector<std::string>* includedContentSha256Out) {
+                                    std::vector<std::string>* includedContentSha256Out,
+                                    nlohmann::json* includedEvidenceOut) {
     std::ostringstream prompt;
 
     std::string goal = context.goal;
@@ -278,7 +291,7 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     }
     bool truncated = false;
     const std::string retrieved = buildRetrievedContext(
-        context.prior_steps, maxContext, &truncated, includedContentSha256Out);
+        context.prior_steps, maxContext, &truncated, includedContentSha256Out, includedEvidenceOut);
     if (contextTruncatedOut) {
         *contextTruncatedOut = truncated;
     }
@@ -741,8 +754,9 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
     try {
         bool contextTruncated = false;
         std::vector<std::string> includedContentSha256;
+        nlohmann::json includedEvidence = nlohmann::json::array();
         const std::string prompt = buildLLMSynthesisPrompt(
-            step, context, config_, &contextTruncated, &includedContentSha256);
+            step, context, config_, &contextTruncated, &includedContentSha256, &includedEvidence);
         if (prompt.empty()) {
             result.success = false;
             result.error_message = "Empty LLM synthesis prompt";
@@ -777,6 +791,8 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
                 {"synthesis_context_truncated", contextTruncated},
                 {"cm1_included_content_sha256", includedContentSha256},
                 {"cm1_included_in_synthesis_available", true},
+                {"included_evidence", includedEvidence},
+                {"conclusion_kind", "model_generated"},
                 {"data", {{"response", "Mock LLM synthesis for tests"},
                           {"prompt_chars", prompt.size()},
                           {"synthesis_prompt", prompt}}}};
@@ -837,6 +853,8 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
             {"generation_id", generated.generation_id},
             {"cm1_included_content_sha256", includedContentSha256},
             {"cm1_included_in_synthesis_available", true},
+            {"included_evidence", includedEvidence},
+            {"conclusion_kind", "model_generated"},
             {"data", {{"response", response}, {"prompt_chars", prompt.size()}}}};
     } catch (const std::exception& e) {
         result.success = false;

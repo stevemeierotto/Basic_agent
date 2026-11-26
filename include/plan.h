@@ -141,6 +141,9 @@ struct Plan {
     nlohmann::json working_trajectory = nlohmann::json::object();
     int working_revisions_count = 0;
     GoalMetricsCheckpoint goal_metrics;
+    // EGAR Stage 1: observed planner context / predecessor links. Absent on legacy rows.
+    bool experience_capture_present = false;
+    nlohmann::json experience_capture = nlohmann::json::object();
 
     nlohmann::json to_json() const;
     /** Planner-boundary view: root `plan` array and string `step_type`. Not the stored plan. */

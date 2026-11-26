@@ -50,6 +50,10 @@ struct Trajectory {
     float success_score = 0.0f;
     int64_t created_at = 0;
     std::vector<float> embedding;     // Goal embedding for similarity search
+    // EGAR Stage 1: mechanical / reflection / planner capture envelope.
+    // Absent on legacy trajectories — loaders must tolerate missing key.
+    bool capture_present = false;
+    nlohmann::json capture = nlohmann::json::object();
 
     nlohmann::json to_json() const;
     static Trajectory from_json(const nlohmann::json& j);

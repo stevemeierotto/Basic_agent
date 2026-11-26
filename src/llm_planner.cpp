@@ -19,6 +19,7 @@
 #include "../include/grag_scorer.h"
 #include "../include/embedding_engine.h"
 #include "../include/experience_provenance.h"
+#include "../include/experience_capture.h"
 #include <chrono>
 #include <cstring>
 #include <dlfcn.h>
@@ -273,6 +274,7 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
     std::size_t trajectory_count = 0;
     float strategy_similarity = 0.0f;
     bool strategy_injected = false;
+    Thoth::ExperienceCapture::PlannerSelectionSnapshot selection;
 
     if (rag_ && rag_->engine && memory_) {
         auto goal_embedding = rag_->engine->embed(prompt_goal);
@@ -293,6 +295,10 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
             strategy_similarity = GragScorer::cosine_similarity(goal_embedding, strategy_emb);
             strategy_context = formatStrategyContext(*strategy, strategy_similarity);
             strategy_injected = true;
+            selection.strategy_selected = true;
+            selection.strategy_id = strategy->strategy_id;
+            selection.strategy_similarity = strategy_similarity;
+            selection.strategy_selected_bytes = strategy_context.size();
 
             StructuredLogger::instance().log(LogLevel::Info, "planner", "STRATEGY_INJECTION",
                 "Injected top-1 scored strategy into planner prompt",
@@ -335,6 +341,13 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
                 : 0;
 
             const auto lesson_role = Thoth::classifyTrajectoryLessonRole(t.success_score);
+            selection.trajectory_selected = true;
+            selection.trajectory_id = t.trajectory_id;
+            selection.include_prior_synthesis = include_prior_synthesis;
+            selection.lesson_role = Thoth::trajectoryLessonRoleName(lesson_role);
+            selection.trajectory_success_score = t.success_score;
+            selection.trajectory_selected_bytes = past_experience.size();
+
             StructuredLogger::instance().log(LogLevel::Info, "planner", "TRAJECTORY_INJECTION",
                 "Injected scored trajectory into planner prompt",
                 {{"goal", prompt_goal},
@@ -354,6 +367,8 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
     if (!reuse_block.empty()) {
         const std::string cappedReuse =
             Thoth::capInjectionText(reuse_block, Thoth::PlannerInjection::kMaxPlanReuseChars);
+        selection.plan_reuse_selected = true;
+        selection.plan_reuse_selected_bytes = cappedReuse.size();
         if (!past_experience.empty()) {
             past_experience += "\n\n";
         }
@@ -409,6 +424,7 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
              {"experience_dropped", prompt_metrics.experience_dropped},
              {"core_exceeds_budget", true}});
         plan = finalizePlanOrFallback(plan.plan_id, prompt_goal, std::nullopt, fallback_used);
+        Thoth::ExperienceCapture::attachObservedPlannerContext(plan, selection, prompt_metrics);
         StructuredLogger::instance().log(
             LogLevel::Info,
             "planner",
@@ -478,6 +494,8 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
         logGeneration(first, true, false, false, depends_on_repaired, Thoth::PlannerFailureClass::None,
                       "accepted", plan);
     }
+
+    Thoth::ExperienceCapture::attachObservedPlannerContext(plan, selection, prompt_metrics);
 
     StructuredLogger::instance().log(
         LogLevel::Info,

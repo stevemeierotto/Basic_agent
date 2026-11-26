@@ -172,6 +172,9 @@ nlohmann::json Plan::to_json() const {
             {"total_tokens", goal_metrics.total_tokens}
         };
     }
+    if (experience_capture_present) {
+        j["experience_capture"] = experience_capture;
+    }
     return j;
 }
 
@@ -254,6 +257,10 @@ Plan Plan::from_json(const nlohmann::json& j) {
         plan.working_trajectory_present = true;
         plan.working_trajectory = j["working_trajectory"];
         plan.working_revisions_count = j.value("working_revisions_count", 0);
+    }
+    if (j.contains("experience_capture") && j["experience_capture"].is_object()) {
+        plan.experience_capture_present = true;
+        plan.experience_capture = j["experience_capture"];
     }
     return plan;
 }

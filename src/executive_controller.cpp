@@ -7,6 +7,7 @@
  */
 
 #include "../include/executive_controller.h"
+#include "../include/experience_capture.h"
 #include "../include/experience_provenance.h"
 #include "../include/agent_context_retrieval.h"
 #include "../include/fixed_evidence_containment.h"
@@ -571,6 +572,10 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
         current_trajectory_.plan_initial = current_plan_;
         current_trajectory_.created_at = current_plan_.created_at_ms;
         current_trajectory_.embedding = goal_embedding_;
+        if (current_plan_.experience_capture_present) {
+            current_trajectory_.capture = current_plan_.experience_capture;
+            current_trajectory_.capture_present = true;
+        }
 
         refresh_goal_state_embeddings_unlocked();
         persist_current_plan_unlocked();
@@ -2168,6 +2173,10 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
         const Trajectory previousTrajectory = current_trajectory_;
         const int previousRevisions = revisions_count_;
         const std::string retiredPlanId = previous.plan_id;
+        const std::string predecessorTrajectoryId =
+            previousTrajectory.trajectory_id.empty()
+                ? ("traj-" + previous.plan_id)
+                : previousTrajectory.trajectory_id;
         current_plan_ = new_plan;
         current_plan_.created_at_ms = nowMs();
         current_plan_.updated_at_ms = current_plan_.created_at_ms;
@@ -2176,9 +2185,14 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
         current_trajectory_ = Trajectory();
         current_trajectory_.trajectory_id = "traj-" + current_plan_.plan_id;
         current_trajectory_.goal = reflection_goal;
-        current_trajectory_.plan_initial = current_plan_;
         current_trajectory_.created_at = current_plan_.created_at_ms;
         current_trajectory_.embedding = goal_embedding_;
+        // Forward-only Stage 1 linkage: stamp predecessor_* on the successor only.
+        Thoth::ExperienceCapture::attachSuccessorPredecessorLinks(
+            current_plan_,
+            current_trajectory_,
+            previous.plan_id,
+            predecessorTrajectoryId);
         revisions_count_ = 0;
         if (!persist_current_plan_unlocked()) {
             current_plan_ = previous;
@@ -2939,6 +2953,15 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
             current_trajectory_.results = current_plan_.steps.empty()
                 ? nlohmann::json::object()
                 : current_plan_.steps.back().result;
+
+            // EGAR Stage 1: stamp mechanical (+ reflection_observed under handoff)
+            // onto the trajectory envelope before the existing saveTrajectory write.
+            Thoth::ExperienceCapture::stampTrajectoryHistoryCapture(
+                current_trajectory_,
+                current_plan_,
+                success_score,
+                reflection_handoff_,
+                reflection_count_ + (reflection_handoff_ ? 1 : 0));
 
             Memory::CognateTrajectoryRecord trajRec;
             trajRec.trajectory_id = current_trajectory_.trajectory_id;

@@ -64,6 +64,9 @@ nlohmann::json Trajectory::to_json() const {
     j["success_score"] = success_score;
     j["created_at"] = created_at;
     j["embedding"] = embedding;
+    if (capture_present) {
+        j["capture"] = capture;
+    }
     
     return j;
 }
@@ -95,6 +98,10 @@ Trajectory Trajectory::from_json(const nlohmann::json& j) {
     t.success_score = j.value("success_score", 0.0f);
     t.created_at = j.value("created_at", static_cast<int64_t>(0));
     t.embedding = j.value("embedding", std::vector<float>());
+    if (j.contains("capture") && j["capture"].is_object()) {
+        t.capture_present = true;
+        t.capture = j["capture"];
+    }
     
     return t;
 }
