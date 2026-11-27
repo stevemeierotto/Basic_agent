@@ -9,6 +9,7 @@
 #include "../include/executive_controller.h"
 #include "../include/experience_capture.h"
 #include "../include/experience_evaluation.h"
+#include "../include/experience_skeleton.h"
 #include "../include/experience_provenance.h"
 #include "../include/agent_context_retrieval.h"
 #include "../include/fixed_evidence_containment.h"
@@ -2967,6 +2968,78 @@ void ExecutiveController::run_autonomous_experience_evaluation() {
                 try {
                     current_trajectory_ = Thoth::Trajectory::from_json(traj_json);
                 } catch (...) {
+                }
+            }
+        }
+    }
+
+    // EGAR Stage 3.1: separate skeleton extraction call. Independent of whether
+    // Stage 2 infer already succeeded or failed; interrupted extracts recover
+    // when no skeleton_extract / skeleton_extract_failed evidence_key exists.
+    {
+        auto loaded_for_skel = memory_->loadTrajectory(traj_id);
+        if (loaded_for_skel) {
+            nlohmann::json traj_skel;
+            try {
+                traj_skel = nlohmann::json::parse(loaded_for_skel->trajectory_json);
+            } catch (...) {
+                traj_skel = nlohmann::json::object();
+            }
+            nlohmann::json capture_skel =
+                traj_skel.contains("capture") && traj_skel["capture"].is_object()
+                    ? traj_skel["capture"]
+                    : nlohmann::json::object();
+            capture_skel =
+                Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture_skel));
+            capture_skel =
+                Thoth::ExperienceSkeleton::ensureReasoningSkeletonsObject(std::move(capture_skel));
+            if (!Thoth::ExperienceSkeleton::skeletonExtractionAlreadyAttempted(capture_skel,
+                                                                               traj_id)) {
+                const std::size_t budget =
+                    Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config_);
+                traj_skel["capture"] = capture_skel;
+                const auto built =
+                    Thoth::ExperienceSkeleton::buildBudgetedSkeletonExtractionPrompt(traj_skel,
+                                                                                     budget);
+                if (built.core_exceeds_budget) {
+                    Thoth::ExperienceSkeleton::recordSkeletonExtractFailed(
+                        capture_skel, traj_id, 0, /*core_exceeds_budget=*/true);
+                } else {
+                    Thoth::GenerationCallContext call;
+                    call.plan_id = plan_id;
+                    call.session_id = session;
+                    call.task_id = task;
+                    call.call_type = "experience_skeleton";
+                    Thoth::GenerationCallScope scope(call);
+                    const Thoth::GenerationOutcome generated =
+                        llm_interface_->generateCall(built.prompt, -1, {}, call);
+                    bool applied = false;
+                    if (generated.ok) {
+                        applied = Thoth::ExperienceSkeleton::applySkeletonExtractionResult(
+                            capture_skel,
+                            traj_skel,
+                            traj_id,
+                            generated.text,
+                            0,
+                            built.truncated);
+                    }
+                    if (!applied) {
+                        Thoth::ExperienceSkeleton::recordSkeletonExtractFailed(capture_skel,
+                                                                               traj_id);
+                    }
+                }
+                traj_skel["capture"] = capture_skel;
+                traj_skel["capture_present"] = true;
+                (void)memory_->saveTrajectoryEvaluationJson(traj_id, traj_skel.dump());
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (current_trajectory_.trajectory_id == traj_id
+                        || current_trajectory_.trajectory_id.empty()) {
+                        try {
+                            current_trajectory_ = Thoth::Trajectory::from_json(traj_skel);
+                        } catch (...) {
+                        }
+                    }
                 }
             }
         }
