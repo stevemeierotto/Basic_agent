@@ -180,6 +180,12 @@ protected:
     void update_trajectory_embedding_unlocked();
     void clear_embeddings_unlocked();
     nlohmann::json store_plan_history(float success_score);
+    /**
+     * EGAR Stage 2 autonomous content evaluation. Must not run while mutex_
+     * is held (generateCall must not nest under the controller lock).
+     * Fail-closed: never clears mechanical score or completed execution.
+     */
+    void run_autonomous_experience_evaluation();
     bool reinforce_plan_graph();
     bool commit_history_aging_unlocked();
     /**

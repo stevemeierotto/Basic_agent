@@ -412,7 +412,17 @@ Thoth::Cm1UserFeedbackDraft BasicAgentPlugin::submitCm1UserFeedback(
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
-    return memory.submitCm1UserFeedback(submission, now);
+    auto draft = memory.submitCm1UserFeedback(submission, now);
+    // Outcome merge is transactional inside Memory. Learning value is never
+    // auto-mapped from CM1; schedule autonomous reevaluation off the submit path.
+    if (draft.disposition == Thoth::Cm1RecordDisposition::Insert) {
+        const auto answer = memory.loadCm1AnswerVersion(submission.answer_id);
+        if (answer && !answer->plan_id.empty()) {
+            (void)memory.runPendingLearningReevaluations(
+                answer->plan_id, &llm, &config);
+        }
+    }
+    return draft;
 }
 
 std::optional<Thoth::Cm1UserFeedback> BasicAgentPlugin::latestCm1UserFeedback(

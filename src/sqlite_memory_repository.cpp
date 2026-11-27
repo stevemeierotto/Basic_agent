@@ -3157,6 +3157,32 @@ std::optional<Cm1AnswerVersionRecord> SQLiteMemoryRepository::loadCm1AnswerVersi
     }
 }
 
+std::vector<Cm1AnswerVersionRecord> SQLiteMemoryRepository::listCm1AnswerVersionsForPlan(
+    const std::string& plan_id) {
+    std::vector<Cm1AnswerVersionRecord> rows;
+    try {
+        if (!db_ || !db_->handle || plan_id.empty()) return rows;
+        const char* sql =
+            "SELECT answer_id, plan_id, step_id, generation_id, content_sha256, created_at_ms "
+            "FROM cm1_answer_versions WHERE plan_id = ? ORDER BY created_at_ms, answer_id;";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return rows;
+        sqlite3_bind_text(stmt, 1, plan_id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            Cm1AnswerVersionRecord record;
+            record.answer_id = safe_col_text(stmt, 0);
+            record.plan_id = safe_col_text(stmt, 1);
+            record.step_id = safe_col_text(stmt, 2);
+            record.generation_id = safe_col_text(stmt, 3);
+            record.content_sha256 = safe_col_text(stmt, 4);
+            record.created_at_ms = sqlite3_column_int64(stmt, 5);
+            rows.push_back(std::move(record));
+        }
+        sqlite3_finalize(stmt);
+    } catch (...) {}
+    return rows;
+}
+
 std::optional<Cm1SynthesisInclusion> SQLiteMemoryRepository::loadCm1SynthesisInclusion(
     const std::string& plan_id, const std::string& step_id) {
     try {

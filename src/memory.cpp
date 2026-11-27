@@ -1,4 +1,5 @@
 #include "../include/memory.h"
+#include "../include/experience_evaluation.h"
 #include "../include/experience_provenance.h"
 #include "../include/grag_scorer.h"
 #include "../include/plan_reuse_config.h"
@@ -10,6 +11,7 @@
 #include "../include/clock.h"
 #include "../include/decision_trace.h"
 #include "../include/file_handler.h"
+#include "../include/trajectory.h"
 #include <iostream>
 #include <algorithm>
 #include <ctime>
@@ -597,11 +599,79 @@ Thoth::Cm1UserFeedbackDraft Memory::submitCm1UserFeedback(
     if (draft.disposition != Thoth::Cm1RecordDisposition::Insert) {
         return draft;
     }
-    if (!repo->insertCm1UserFeedback(draft.record)) {
+
+    const std::string traj_id =
+        answer && !answer->plan_id.empty() ? ("traj-" + answer->plan_id) : std::string();
+    auto traj = traj_id.empty() ? std::nullopt : repo->loadTrajectory(traj_id);
+
+    // Traj absent: CM1-only path (durable SoR for raw feedback; reconcile later).
+    if (!traj) {
+        if (!repo->insertCm1UserFeedback(draft.record)) {
+            Thoth::Cm1UserFeedbackDraft failed;
+            failed.message = "Feedback could not be stored.";
+            return failed;
+        }
+        return draft;
+    }
+
+    nlohmann::json traj_json;
+    try {
+        traj_json = nlohmann::json::parse(traj->trajectory_json);
+    } catch (...) {
+        Thoth::Cm1UserFeedbackDraft failed;
+        failed.message = "Trajectory JSON could not be parsed for evaluation merge.";
+        return failed;
+    }
+    Thoth::Trajectory parsed = Thoth::Trajectory::from_json(traj_json);
+    nlohmann::json capture =
+        parsed.capture_present && parsed.capture.is_object() ? parsed.capture
+                                                             : nlohmann::json::object();
+    const auto outcome =
+        Thoth::ExperienceEvaluation::outcomeFromUserFeedback(draft.record, created_at_ms);
+    // Learning value is not auto-assigned from CM1; autonomous reevaluation does that.
+    Thoth::ExperienceEvaluation::AxisUpdate no_learning;
+    const std::string evidence_key = "feedback:" + draft.record.feedback_id;
+    Thoth::ExperienceEvaluation::mergeEvaluationUpdate(
+        capture,
+        "cm1_user_feedback",
+        evidence_key,
+        "cm1_bridge",
+        outcome,
+        no_learning,
+        nlohmann::json::array({{{"type", "feedback_id"}, {"id", draft.record.feedback_id}}}),
+        created_at_ms);
+    parsed.capture = std::move(capture);
+    parsed.capture_present = true;
+    traj->trajectory_json = parsed.to_json().dump();
+    // Preserve mechanical score and aging columns from the loaded row.
+
+    if (!repo->beginTransaction()) {
         Thoth::Cm1UserFeedbackDraft failed;
         failed.message = "Feedback could not be stored.";
         return failed;
     }
+    if (!repo->insertCm1UserFeedback(draft.record)) {
+        repo->rollback();
+        Thoth::Cm1UserFeedbackDraft failed;
+        failed.message = "Feedback could not be stored.";
+        return failed;
+    }
+    const bool force_fail = fail_next_trajectory_save_for_tests_;
+    if (force_fail) fail_next_trajectory_save_for_tests_ = false;
+    if (force_fail || !repo->saveTrajectory(*traj)) {
+        repo->rollback();
+        Thoth::Cm1UserFeedbackDraft failed;
+        failed.message = "Feedback could not be stored.";
+        return failed;
+    }
+    if (!repo->commit()) {
+        Thoth::Cm1UserFeedbackDraft failed;
+        failed.message = "Feedback could not be stored.";
+        return failed;
+    }
+    const CognateTrajectoryRecord indexed = *traj;
+    lock.unlock();
+    updateTrajectoryIndex(indexed);
     return draft;
 }
 
@@ -635,11 +705,77 @@ Thoth::Cm1VerifiedLabelDraft Memory::submitCm1VerifiedLabel(
     if (draft.disposition != Thoth::Cm1RecordDisposition::Insert) {
         return draft;
     }
-    if (!repo->insertCm1VerifiedLabel(draft.record)) {
+
+    const std::string traj_id =
+        answer && !answer->plan_id.empty() ? ("traj-" + answer->plan_id) : std::string();
+    auto traj = traj_id.empty() ? std::nullopt : repo->loadTrajectory(traj_id);
+
+    if (!traj) {
+        if (!repo->insertCm1VerifiedLabel(draft.record)) {
+            Thoth::Cm1VerifiedLabelDraft failed;
+            failed.message = "Verified label could not be stored.";
+            return failed;
+        }
+        return draft;
+    }
+
+    nlohmann::json traj_json;
+    try {
+        traj_json = nlohmann::json::parse(traj->trajectory_json);
+    } catch (...) {
+        Thoth::Cm1VerifiedLabelDraft failed;
+        failed.message = "Trajectory JSON could not be parsed for evaluation merge.";
+        return failed;
+    }
+    Thoth::Trajectory parsed = Thoth::Trajectory::from_json(traj_json);
+    nlohmann::json capture =
+        parsed.capture_present && parsed.capture.is_object() ? parsed.capture
+                                                             : nlohmann::json::object();
+    const auto outcome =
+        Thoth::ExperienceEvaluation::outcomeFromVerifiedLabel(draft.record, created_at_ms);
+    Thoth::ExperienceEvaluation::AxisUpdate no_learning;
+    const std::string evidence_key = "label:" + draft.record.label_id;
+    Thoth::ExperienceEvaluation::mergeEvaluationUpdate(
+        capture,
+        "cm1_verified_label",
+        evidence_key,
+        "cm1_bridge",
+        outcome,
+        no_learning,
+        nlohmann::json::array({{{"type", "label_id"}, {"id", draft.record.label_id}},
+                               {{"type", "protocol_id"}, {"id", draft.record.protocol_id}}}),
+        created_at_ms);
+    parsed.capture = std::move(capture);
+    parsed.capture_present = true;
+    traj->trajectory_json = parsed.to_json().dump();
+
+    if (!repo->beginTransaction()) {
         Thoth::Cm1VerifiedLabelDraft failed;
         failed.message = "Verified label could not be stored.";
         return failed;
     }
+    if (!repo->insertCm1VerifiedLabel(draft.record)) {
+        repo->rollback();
+        Thoth::Cm1VerifiedLabelDraft failed;
+        failed.message = "Verified label could not be stored.";
+        return failed;
+    }
+    const bool force_fail = fail_next_trajectory_save_for_tests_;
+    if (force_fail) fail_next_trajectory_save_for_tests_ = false;
+    if (force_fail || !repo->saveTrajectory(*traj)) {
+        repo->rollback();
+        Thoth::Cm1VerifiedLabelDraft failed;
+        failed.message = "Verified label could not be stored.";
+        return failed;
+    }
+    if (!repo->commit()) {
+        Thoth::Cm1VerifiedLabelDraft failed;
+        failed.message = "Verified label could not be stored.";
+        return failed;
+    }
+    const CognateTrajectoryRecord indexed = *traj;
+    lock.unlock();
+    updateTrajectoryIndex(indexed);
     return draft;
 }
 
@@ -648,6 +784,207 @@ std::optional<Thoth::Cm1VerifiedLabel> Memory::latestCm1VerifiedLabel(
     std::shared_lock lock(mtx);
     if (!repo) return std::nullopt;
     return repo->latestCm1VerifiedLabel(answer_id, protocol_id);
+}
+
+std::vector<Thoth::Cm1AnswerVersionRecord> Memory::listCm1AnswerVersionsForPlan(
+    const std::string& plan_id) const {
+    std::shared_lock lock(mtx);
+    if (!repo) return {};
+    return repo->listCm1AnswerVersionsForPlan(plan_id);
+}
+
+void Memory::failNextTrajectorySaveForTests() {
+    std::unique_lock lock(mtx);
+    fail_next_trajectory_save_for_tests_ = true;
+}
+
+bool Memory::saveTrajectoryEvaluationJson(const std::string& trajectory_id,
+                                          const std::string& trajectory_json) {
+    std::unique_lock lock(mtx);
+    if (!repo || trajectory_id.empty() || trajectory_json.empty()) return false;
+    auto traj = repo->loadTrajectory(trajectory_id);
+    if (!traj) return false;
+    if (fail_next_trajectory_save_for_tests_) {
+        fail_next_trajectory_save_for_tests_ = false;
+        return false;
+    }
+    traj->trajectory_json = trajectory_json;
+    if (!repo->saveTrajectory(*traj)) return false;
+    const CognateTrajectoryRecord indexed = *traj;
+    lock.unlock();
+    updateTrajectoryIndex(indexed);
+    return true;
+}
+
+bool Memory::reconcileTrajectoryEvaluationFromCm1(const std::string& plan_id) {
+    std::unique_lock lock(mtx);
+    if (!repo || plan_id.empty()) return false;
+    const std::string traj_id = "traj-" + plan_id;
+    auto traj = repo->loadTrajectory(traj_id);
+    if (!traj) return true; // nothing to reconcile yet
+
+    nlohmann::json traj_json;
+    try {
+        traj_json = nlohmann::json::parse(traj->trajectory_json);
+    } catch (...) {
+        return false;
+    }
+    Thoth::Trajectory parsed = Thoth::Trajectory::from_json(traj_json);
+    nlohmann::json capture =
+        parsed.capture_present && parsed.capture.is_object() ? parsed.capture
+                                                             : nlohmann::json::object();
+    bool changed = false;
+    const auto answers = repo->listCm1AnswerVersionsForPlan(plan_id);
+    for (const auto& answer : answers) {
+        for (const auto& fb : repo->listCm1UserFeedback(answer.answer_id)) {
+            const std::string evidence_key = "feedback:" + fb.feedback_id;
+            if (Thoth::ExperienceEvaluation::historyHasEvidenceKey(
+                    capture.contains("evaluation") ? capture["evaluation"] : nlohmann::json{},
+                    evidence_key)) {
+                continue;
+            }
+            const auto outcome =
+                Thoth::ExperienceEvaluation::outcomeFromUserFeedback(fb, fb.created_at_ms);
+            Thoth::ExperienceEvaluation::AxisUpdate no_learning;
+            if (Thoth::ExperienceEvaluation::mergeEvaluationUpdate(
+                    capture,
+                    "reconcile",
+                    evidence_key,
+                    "cm1_bridge",
+                    outcome,
+                    no_learning,
+                    nlohmann::json::array({{{"type", "feedback_id"}, {"id", fb.feedback_id}}}),
+                    fb.created_at_ms)) {
+                changed = true;
+            }
+        }
+        for (const auto& label : repo->listCm1VerifiedLabels(answer.answer_id)) {
+            const std::string evidence_key = "label:" + label.label_id;
+            if (Thoth::ExperienceEvaluation::historyHasEvidenceKey(
+                    capture.contains("evaluation") ? capture["evaluation"] : nlohmann::json{},
+                    evidence_key)) {
+                continue;
+            }
+            const auto outcome =
+                Thoth::ExperienceEvaluation::outcomeFromVerifiedLabel(label, label.created_at_ms);
+            Thoth::ExperienceEvaluation::AxisUpdate no_learning;
+            if (Thoth::ExperienceEvaluation::mergeEvaluationUpdate(
+                    capture,
+                    "reconcile",
+                    evidence_key,
+                    "cm1_bridge",
+                    outcome,
+                    no_learning,
+                    nlohmann::json::array({{{"type", "label_id"}, {"id", label.label_id}}}),
+                    label.created_at_ms)) {
+                changed = true;
+            }
+        }
+    }
+    if (!changed) return true;
+    parsed.capture = std::move(capture);
+    parsed.capture_present = true;
+    traj->trajectory_json = parsed.to_json().dump();
+    if (fail_next_trajectory_save_for_tests_) {
+        fail_next_trajectory_save_for_tests_ = false;
+        return false;
+    }
+    if (!repo->saveTrajectory(*traj)) return false;
+    const CognateTrajectoryRecord indexed = *traj;
+    lock.unlock();
+    updateTrajectoryIndex(indexed);
+    return true;
+}
+
+bool Memory::runPendingLearningReevaluations(const std::string& plan_id,
+                                             LLMInterface* llm,
+                                             const Config* config) {
+    if (!llm || plan_id.empty()) return true;
+    const std::string traj_id = "traj-" + plan_id;
+    auto loaded = loadTrajectory(traj_id);
+    if (!loaded) return true;
+
+    nlohmann::json traj_json;
+    try {
+        traj_json = nlohmann::json::parse(loaded->trajectory_json);
+    } catch (...) {
+        return false;
+    }
+    nlohmann::json capture =
+        traj_json.contains("capture") && traj_json["capture"].is_object()
+            ? traj_json["capture"]
+            : nlohmann::json::object();
+    capture = Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture));
+    auto& ev = capture["evaluation"];
+
+    // Accumulated CM1 evidence from Memory (raw SoR), not only the triggering event.
+    nlohmann::json accumulated = nlohmann::json::array();
+    std::vector<std::string> pending_keys;
+    {
+        std::shared_lock lock(mtx);
+        if (!repo) return false;
+        for (const auto& answer : repo->listCm1AnswerVersionsForPlan(plan_id)) {
+            for (const auto& fb : repo->listCm1UserFeedback(answer.answer_id)) {
+                const std::string key = "feedback:" + fb.feedback_id;
+                accumulated.push_back(Thoth::ExperienceEvaluation::cm1FeedbackEvidenceJson(fb));
+                if (Thoth::ExperienceEvaluation::cm1EvidenceNeedsLearningReeval(ev, key)) {
+                    pending_keys.push_back(key);
+                }
+            }
+            for (const auto& label : repo->listCm1VerifiedLabels(answer.answer_id)) {
+                const std::string key = "label:" + label.label_id;
+                accumulated.push_back(Thoth::ExperienceEvaluation::cm1LabelEvidenceJson(label));
+                if (Thoth::ExperienceEvaluation::cm1EvidenceNeedsLearningReeval(ev, key)) {
+                    pending_keys.push_back(key);
+                }
+            }
+        }
+    }
+    if (pending_keys.empty()) return true;
+
+    const std::size_t budget = Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config);
+    bool all_ok = true;
+    for (const auto& cm1_key : pending_keys) {
+        // Re-check after prior iterations may have updated capture.
+        if (!Thoth::ExperienceEvaluation::cm1EvidenceNeedsLearningReeval(
+                capture.contains("evaluation") ? capture["evaluation"] : nlohmann::json{},
+                cm1_key)) {
+            continue;
+        }
+        traj_json["capture"] = capture;
+        const auto built = Thoth::ExperienceEvaluation::buildBudgetedEvaluationPrompt(
+            traj_json, budget, /*learning_reeval_only=*/true, accumulated);
+        if (built.core_exceeds_budget) {
+            Thoth::ExperienceEvaluation::recordLearningReevalFailed(capture, cm1_key);
+            all_ok = false;
+            continue;
+        }
+        Thoth::GenerationCallContext call;
+        call.plan_id = plan_id;
+        call.call_type = "experience_eval";
+        Thoth::GenerationCallScope scope(call);
+        const Thoth::GenerationOutcome generated = llm->generateCall(built.prompt, -1, {}, call);
+        nlohmann::json refs = nlohmann::json::array({{{"type", "cm1_evidence_key"}, {"id", cm1_key}}});
+        if (built.truncated) {
+            refs.push_back({{"type", "flag"}, {"id", "eval_context_truncated"}});
+        }
+        bool applied = false;
+        if (generated.ok) {
+            applied = Thoth::ExperienceEvaluation::applyLearningReevalResult(
+                capture, cm1_key, generated.text, refs);
+        }
+        if (!applied) {
+            Thoth::ExperienceEvaluation::recordLearningReevalFailed(capture, cm1_key);
+            all_ok = false;
+        }
+    }
+    traj_json["capture"] = capture;
+    traj_json["capture_present"] = true;
+    if (!saveTrajectoryEvaluationJson(traj_id, traj_json.dump())) {
+        // CM1 durable evidence already committed; evaluation write failure is non-fatal.
+        return false;
+    }
+    return all_ok;
 }
 
 std::vector<Memory::EpisodeStepRecord> Memory::getRecentEpisodeSteps(const std::string& goal_id, int n) const {

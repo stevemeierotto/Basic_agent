@@ -202,6 +202,38 @@ public:
         const Thoth::Cm1VerifiedLabelSubmission& submission, std::int64_t created_at_ms);
     std::optional<Thoth::Cm1VerifiedLabel> latestCm1VerifiedLabel(
         const std::string& answer_id, const std::string& protocol_id) const;
+    std::vector<Thoth::Cm1AnswerVersionRecord> listCm1AnswerVersionsForPlan(
+        const std::string& plan_id) const;
+
+    /**
+     * EGAR Stage 2: apply durable CM1 feedback/labels onto traj-<plan_id>
+     * capture.evaluation when the trajectory exists. Idempotent by evidence_key.
+     * Returns true when no write was needed or the merge committed.
+     */
+    bool reconcileTrajectoryEvaluationFromCm1(const std::string& plan_id);
+
+    /**
+     * EGAR Stage 2: for each CM1 feedback/label already merged into traj
+     * evaluation history but lacking an autonomous_reeval evidence_key, run one
+     * learning-value generateCall with budgeted episode context + accumulated
+     * CM1 evidence. Idempotent. Failures record autonomous_reeval_failed only;
+     * durable CM1 rows and outcome merges are never rolled back.
+     * Must not be called while holding Memory::mtx from another path that
+     * nests updateTrajectoryIndex.
+     */
+    bool runPendingLearningReevaluations(const std::string& plan_id,
+                                         LLMInterface* llm,
+                                         const Config* config = nullptr);
+
+    /**
+     * Persist an already-merged trajectory JSON while preserving usage_count,
+     * tier, success_score, embeddings, and plan_origin from the loaded row.
+     */
+    bool saveTrajectoryEvaluationJson(const std::string& trajectory_id,
+                                      const std::string& trajectory_json);
+
+    /** Test hook: next saveTrajectoryEvaluationJson / combined CM1 traj write fails once. */
+    void failNextTrajectorySaveForTests();
 
     std::shared_ptr<Thoth::MemoryRepository> getRepo() const;
 
@@ -281,4 +313,5 @@ private:
 
     mutable std::shared_mutex mtx;     // protects data and repository access
     std::vector<TrajectoryIndexEntry> trajectory_index_; // Phase 7.7
+    bool fail_next_trajectory_save_for_tests_ = false;
 };

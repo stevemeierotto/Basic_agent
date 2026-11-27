@@ -8,6 +8,7 @@
 
 #include "../include/executive_controller.h"
 #include "../include/experience_capture.h"
+#include "../include/experience_evaluation.h"
 #include "../include/experience_provenance.h"
 #include "../include/agent_context_retrieval.h"
 #include "../include/fixed_evidence_containment.h"
@@ -1266,10 +1267,13 @@ void ExecutiveController::decide_transition() {
                 reflection_handoff_ = false;
                 if (!current_plan_.graph_reinforced) {
                     current_plan_.status = PlanStatus::ACTIVE;
+                    lock.unlock();
+                    run_autonomous_experience_evaluation();
                     return;
                 }
                 auto reflection_meta = log_reflection_replan(score, reflection_count_);
                 lock.unlock();
+                run_autonomous_experience_evaluation();
                 emit_event(EventType::REFLECTION_REPLAN, "", reflection_meta);
                 continue_pending_reflection(nullptr);
                 return;
@@ -1298,6 +1302,7 @@ void ExecutiveController::decide_transition() {
             if (memory_) memory_->deleteActivePlan(current_plan_.plan_id);
 
             lock.unlock();
+            run_autonomous_experience_evaluation();
             if (!history_meta.is_null()) {
                 emit_event(EventType::PLAN_HISTORY_STORED, "", history_meta);
             }
@@ -2884,6 +2889,107 @@ void parkForGraphCampaignHalt(const char* boundary) {
 
 } // namespace
 
+void ExecutiveController::run_autonomous_experience_evaluation() {
+    if (!memory_ || !llm_interface_) return;
+    std::string traj_id;
+    std::string plan_id;
+    std::string session;
+    std::string task;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        traj_id = current_trajectory_.trajectory_id;
+        if (traj_id.empty() && !current_plan_.plan_id.empty()) {
+            traj_id = "traj-" + current_plan_.plan_id;
+        }
+        plan_id = current_plan_.plan_id;
+        session = session_id_;
+        task = mtcp_task_id_;
+    }
+    if (traj_id.empty()) return;
+
+    auto loaded = memory_->loadTrajectory(traj_id);
+    if (!loaded) return;
+    nlohmann::json traj_json;
+    try {
+        traj_json = nlohmann::json::parse(loaded->trajectory_json);
+    } catch (...) {
+        return;
+    }
+    nlohmann::json capture =
+        traj_json.contains("capture") && traj_json["capture"].is_object()
+            ? traj_json["capture"]
+            : nlohmann::json::object();
+    capture = Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture));
+    const std::string success_key = "autonomous_infer:" + traj_id + ":0";
+    const std::string failed_key = "autonomous_infer_failed:" + traj_id + ":0";
+    const bool already_inferred =
+        Thoth::ExperienceEvaluation::historyHasEvidenceKey(capture["evaluation"], success_key)
+        || Thoth::ExperienceEvaluation::historyHasEvidenceKey(capture["evaluation"], failed_key);
+
+    if (!already_inferred) {
+        const std::size_t budget =
+            Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config_);
+        const auto built = Thoth::ExperienceEvaluation::buildBudgetedEvaluationPrompt(
+            traj_json, budget, /*learning_reeval_only=*/false);
+        if (built.core_exceeds_budget) {
+            Thoth::ExperienceEvaluation::recordAutonomousInferFailed(
+                capture, traj_id, 0, /*core_exceeds_budget=*/true);
+        } else {
+            Thoth::GenerationCallContext call;
+            call.plan_id = plan_id;
+            call.session_id = session;
+            call.task_id = task;
+            call.call_type = "experience_eval";
+            Thoth::GenerationCallScope scope(call);
+            const Thoth::GenerationOutcome generated =
+                llm_interface_->generateCall(built.prompt, -1, {}, call);
+            bool applied = false;
+            if (generated.ok) {
+                applied = Thoth::ExperienceEvaluation::applyAutonomousInferResult(
+                    capture,
+                    traj_id,
+                    generated.text,
+                    0,
+                    built.truncated,
+                    built.core_exceeds_budget);
+            }
+            if (!applied) {
+                Thoth::ExperienceEvaluation::recordAutonomousInferFailed(capture, traj_id);
+            }
+        }
+        traj_json["capture"] = capture;
+        traj_json["capture_present"] = true;
+        (void)memory_->saveTrajectoryEvaluationJson(traj_id, traj_json.dump());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (current_trajectory_.trajectory_id == traj_id
+                || current_trajectory_.trajectory_id.empty()) {
+                try {
+                    current_trajectory_ = Thoth::Trajectory::from_json(traj_json);
+                } catch (...) {
+                }
+            }
+        }
+    }
+
+    // CM1-driven learning reevaluation (accumulated evidence). Safe after unlock.
+    if (!plan_id.empty()) {
+        (void)memory_->runPendingLearningReevaluations(
+            plan_id, llm_interface_, config_);
+        if (const auto reloaded = memory_->loadTrajectory(traj_id)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (current_trajectory_.trajectory_id == traj_id
+                || current_trajectory_.trajectory_id.empty()) {
+                try {
+                    current_trajectory_ = Thoth::Trajectory::from_json(
+                        nlohmann::json::parse(reloaded->trajectory_json));
+                } catch (...) {
+                }
+            }
+        }
+    }
+}
+
 nlohmann::json ExecutiveController::store_plan_history(float success_score) {
     if (!memory_ || current_plan_.plan_id.empty()) {
         active_sets_.clear();
@@ -2963,6 +3069,9 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
                 reflection_handoff_,
                 reflection_count_ + (reflection_handoff_ ? 1 : 0));
 
+            // EGAR Stage 2: both axes start unevaluated (no mechanical proxy).
+            Thoth::ExperienceEvaluation::stampInitialUnevaluated(current_trajectory_);
+
             Memory::CognateTrajectoryRecord trajRec;
             trajRec.trajectory_id = current_trajectory_.trajectory_id;
             trajRec.goal = current_trajectory_.goal;
@@ -2977,6 +3086,20 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
                 trajRec.embedding_compat_id.clear();
             }
             if (!memory_->saveTrajectory(trajRec)) return nlohmann::json();
+
+            // Late CM1 evidence that arrived before the traj row is durable.
+            // Failures here must not unwind the completed history write.
+            (void)memory_->reconcileTrajectoryEvaluationFromCm1(current_plan_.plan_id);
+            if (const auto reloaded =
+                    memory_->loadTrajectory(current_trajectory_.trajectory_id)) {
+                try {
+                    current_trajectory_ =
+                        Thoth::Trajectory::from_json(nlohmann::json::parse(reloaded->trajectory_json));
+                } catch (...) {
+                }
+            }
+            // Autonomous infer runs after store_plan_history releases mutex_
+            // (see run_autonomous_experience_evaluation).
 
             if (graphCampaignHaltEnabled("THOTH_HALT_AFTER_TRAJECTORY_COMMIT")) {
                 parkForGraphCampaignHalt("after_trajectory_commit");

@@ -148,6 +148,8 @@ public:
     bool insertCm1AnswerVersion(const Cm1AnswerVersionRecord& record) override;
     std::optional<Cm1AnswerVersionRecord> loadCm1AnswerVersion(
         const std::string& answer_id) override;
+    std::vector<Cm1AnswerVersionRecord> listCm1AnswerVersionsForPlan(
+        const std::string& plan_id) override;
     bool insertCm1BreadthEstimate(const Cm1BreadthEstimate& record) override;
     std::optional<Cm1BreadthEstimate> loadCm1BreadthEstimate(
         const std::string& estimate_id) override;
