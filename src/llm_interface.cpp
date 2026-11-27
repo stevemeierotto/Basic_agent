@@ -1,4 +1,5 @@
 #include "../include/llm_interface.h"
+#include "../include/chat_prompt_config.h"
 #include "../include/cm1_foreground.h"
 #include "../include/decision_trace.h"
 #include "../include/generation_budget.h"
@@ -493,10 +494,13 @@ std::string flattenChatRequestForTelemetry(const Thoth::InferenceChatRequest& re
 Thoth::InferenceGenerateResult LLMInterface::queryDetailedChat(
     const Thoth::InferenceChatRequest& chat_request,
     int num_predict_override,
-    const std::vector<std::string>& stop_sequences) {
+    const std::vector<std::string>& stop_sequences,
+    std::optional<double> temperature_override,
+    std::optional<long> timeout_seconds) {
     Thoth::InferenceGenerateResult result;
     const std::string telemetryPrompt = flattenChatRequestForTelemetry(chat_request);
     try {
+        if (discoveryMustYield(result)) return result;
         if (auto fail = Thoth::RobustnessMockResponses::popFailure()) {
             result.ok = false;
             result.error = *fail;
@@ -506,6 +510,7 @@ Thoth::InferenceGenerateResult LLMInterface::queryDetailedChat(
         if (auto scripted = Thoth::RobustnessMockResponses::pop()) {
             result.ok = true;
             result.text = *scripted;
+            result.finish_reason = Thoth::RobustnessMockResponses::lastFinishReason();
             recordTokenUsage(estimateTokenUsage(telemetryPrompt, result.text));
             return result;
         }
@@ -528,6 +533,9 @@ Thoth::InferenceGenerateResult LLMInterface::queryDetailedChat(
         }
 
         std::lock_guard<std::recursive_mutex> lock(llmMutex);
+        // After the lock, so a goal that became active before this call can
+        // take the mutex without waiting for HTTP.
+        if (discoveryMustYield(result)) return result;
         try {
             ensureInferenceClient();
         } catch (const std::exception& e) {
@@ -540,6 +548,9 @@ Thoth::InferenceGenerateResult LLMInterface::queryDetailedChat(
         }
 
         double temperature = config ? config->temperature : 0.7;
+        if (temperature_override.has_value()) {
+            temperature = *temperature_override;
+        }
         double topP = config ? config->top_p : 1.0;
         const int maxTokens = resolveRequestedMaxTokens(config, num_predict_override);
         std::string model = resolveOllamaModel();
@@ -557,10 +568,14 @@ Thoth::InferenceGenerateResult LLMInterface::queryDetailedChat(
         request.max_tokens = maxTokens;
         request.stop_sequences = stop_sequences;
         applyConfiguredSeed(request.seed);
+        if (timeout_seconds.has_value()) {
+            request.timeout_seconds = timeout_seconds;
+        }
 
         const auto started = std::chrono::steady_clock::now();
         result = inference_client_->generateChat(request);
         if (!result.ok && result.error.find("not found") != std::string::npos) {
+            if (discoveryMustYield(result)) return result;
             const std::string detected = detectOllamaModel();
             if (!detected.empty() && detected != model) {
                 selectedModel = detected;
@@ -610,6 +625,25 @@ Thoth::InferenceGenerateResult LLMInterface::queryDetailedChat(
     }
 }
 
+namespace {
+
+/** Pre-select completions for ollama; never used as a post-failure chat retry. */
+bool generateCallPrefersCompletionsBackend(Thoth::InferenceClient* client) {
+    if (client != nullptr && client->backendName() == "ollama") {
+        return true;
+    }
+    if (client == nullptr) {
+        try {
+            return Thoth::resolveInferenceBackend() == Thoth::InferenceBackend::Ollama;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 Thoth::GenerationOutcome LLMInterface::generateCall(
     const std::string& prompt,
     int num_predict_override,
@@ -640,8 +674,31 @@ Thoth::GenerationOutcome LLMInterface::generateCall(
     struct ClearProgressId {
         ~ClearProgressId() { Thoth::GenerationProgressIds::clear(); }
     } clear_progress_id;
-    const Thoth::InferenceGenerateResult detailed = queryDetailed(
-        prompt, outcome.requested_max_tokens, stop_sequences, temperature_override, timeout_seconds);
+
+    const auto mode = Thoth::ChatPrompt::generateCallInferenceModeFromEnv();
+    bool use_chat = (mode == Thoth::ChatPrompt::GenerateCallInferenceMode::Chat);
+    if (use_chat) {
+        std::lock_guard<std::recursive_mutex> lock(llmMutex);
+        // Prefer an already-injected client backend; otherwise env backend.
+        // Do not create a client here — mock gates in query* still own that.
+        if (generateCallPrefersCompletionsBackend(inference_client_.get())) {
+            use_chat = false;
+        }
+    }
+
+    Thoth::InferenceGenerateResult detailed;
+    if (use_chat) {
+        Thoth::InferenceChatRequest chat_request;
+        chat_request.messages.push_back({"user", prompt});
+        detailed = queryDetailedChat(
+            chat_request, outcome.requested_max_tokens, stop_sequences, temperature_override,
+            timeout_seconds);
+    } else {
+        detailed = queryDetailed(
+            prompt, outcome.requested_max_tokens, stop_sequences, temperature_override,
+            timeout_seconds);
+    }
+
     outcome.ok = detailed.ok;
     outcome.error = detailed.error;
     outcome.text = detailed.text;

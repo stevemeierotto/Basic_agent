@@ -29,7 +29,7 @@ public:
 
     virtual InferenceGenerateResult generate(const InferenceGenerateRequest& request) = 0;
     /** Phase A — default unsupported; llama_cpp overrides for /v1/chat/completions. */
-    virtual InferenceGenerateResult generateChat(const InferenceChatRequest& request) {
+    virtual InferenceGenerateResult generateChat(const InferenceChatRequest& /*request*/) {
         InferenceGenerateResult result;
         result.error = "Chat completions not supported for this inference backend";
         return result;

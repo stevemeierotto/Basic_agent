@@ -141,6 +141,41 @@ inline const char* chatInferenceModeLabel(ChatInferenceMode mode) {
     }
 }
 
+/**
+ * Shared generateCall routing — independent of conversational THOTH_CHAT_INFERENCE_MODE.
+ * Default chat: user-only /v1/chat/completions (native server template). Completions
+ * remains an explicit rollback via THOTH_GENERATE_CALL_INFERENCE_MODE=completions.
+ */
+enum class GenerateCallInferenceMode {
+    Completions,
+    Chat,
+};
+
+inline GenerateCallInferenceMode generateCallInferenceModeFromEnv() {
+    const char* env = std::getenv("THOTH_GENERATE_CALL_INFERENCE_MODE");
+    if (env == nullptr || env[0] == '\0') {
+        return GenerateCallInferenceMode::Chat;
+    }
+    std::string value(env);
+    for (char& c : value) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (value == "completions") {
+        return GenerateCallInferenceMode::Completions;
+    }
+    return GenerateCallInferenceMode::Chat;
+}
+
+inline const char* generateCallInferenceModeLabel(GenerateCallInferenceMode mode) {
+    switch (mode) {
+    case GenerateCallInferenceMode::Chat:
+        return "chat";
+    case GenerateCallInferenceMode::Completions:
+    default:
+        return "completions";
+    }
+}
+
 } // namespace ChatPrompt
 
 } // namespace Thoth

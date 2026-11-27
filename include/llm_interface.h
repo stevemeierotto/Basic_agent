@@ -62,14 +62,23 @@ public:
         std::optional<double> temperature_override = std::nullopt,
         std::optional<long> timeout_seconds = std::nullopt);
 
-    /** Phase A — structured chat generate via /v1/chat/completions (llama_cpp only). */
+    /**
+     * Phase A — structured chat generate via /v1/chat/completions (llama_cpp).
+     * Temperature / timeout overrides match queryDetailed for shared generateCall parity.
+     */
     Thoth::InferenceGenerateResult queryDetailedChat(
         const Thoth::InferenceChatRequest& request,
         int num_predict_override,
-        const std::vector<std::string>& stop_sequences);
+        const std::vector<std::string>& stop_sequences,
+        std::optional<double> temperature_override = std::nullopt,
+        std::optional<long> timeout_seconds = std::nullopt);
 
     /**
      * Call-scoped generation. The returned outcome belongs to this invocation.
+     * Default (THOTH_GENERATE_CALL_INFERENCE_MODE unset/chat): user-only
+     * /v1/chat/completions so the server applies its native chat template.
+     * Explicit completions mode or an ollama backend (selected before inference)
+     * uses /v1/completions — failed chat calls are not retried as completions.
      * When THOTH_GENERATION_MAX_TOKENS is set, it replaces num_predict_override.
      * A temperature override applies to this call only. Unset uses Config::temperature.
      * A timeout override is capped by the shared generation timeout. Unset uses that timeout.
