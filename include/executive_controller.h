@@ -173,10 +173,18 @@ protected:
     friend struct ExecutiveControllerP0TestAccess;
     std::string state_to_name(ControllerState state) const;
     void transition_to_unlocked(ControllerState new_state);
-    void update_goal_embedding_unlocked(const std::string& goal);
-    void update_current_embedding_unlocked();
+
+    /** Deferred EMBEDDING_FAILED payload; emit only while mutex_ is not held. */
+    struct EmbeddingFailureNotice {
+        std::string type;   // "goal" or "state"
+        std::string input;
+    };
+    void emit_embedding_failure_events(const std::vector<EmbeddingFailureNotice>& failures);
+    void update_goal_embedding_unlocked(const std::string& goal,
+                                        std::vector<EmbeddingFailureNotice>* failures);
+    void update_current_embedding_unlocked(std::vector<EmbeddingFailureNotice>* failures);
     /** C7: single embedBatch call for goal G and current-state C vectors. */
-    void refresh_goal_state_embeddings_unlocked();
+    void refresh_goal_state_embeddings_unlocked(std::vector<EmbeddingFailureNotice>* failures);
     void update_trajectory_embedding_unlocked();
     void clear_embeddings_unlocked();
     nlohmann::json store_plan_history(float success_score);

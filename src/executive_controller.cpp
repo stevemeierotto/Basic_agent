@@ -532,9 +532,10 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
     emit_event(EventType::STATE_CHANGED);
 
     nlohmann::json plan_reuse_meta;
+    std::vector<EmbeddingFailureNotice> embedding_failures;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        update_goal_embedding_unlocked(goal);
+        update_goal_embedding_unlocked(goal, &embedding_failures);
 
         // Phase 5: Plan History Reuse logic
         std::string enhanced_goal = goal;
@@ -579,13 +580,17 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
             current_trajectory_.capture_present = true;
         }
 
-        refresh_goal_state_embeddings_unlocked();
+        refresh_goal_state_embeddings_unlocked(&embedding_failures);
         persist_current_plan_unlocked();
 
         fixed_evidence_roots_ = fixed_evidence_roots;
         state_ = ControllerState::IDLE;
         running_ = true;
     }
+
+    // Embed failures first (chronological), then plan announcements. Never emit
+    // EMBEDDING_FAILED while mutex_ is held (nested lock deadlock).
+    emit_embedding_failure_events(embedding_failures);
 
     // Announce the plan before the loop can emit STEP_STARTED. The Plan
     // surface creates its rows from PLAN_CREATED; a step event that arrives
@@ -674,6 +679,7 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
     bool startLoop = false;
     bool continueReflection = false;
     bool finishHistoryTail = false;
+    std::vector<EmbeddingFailureNotice> embedding_failures;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_requested_ = false;
@@ -698,8 +704,8 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
             failClosed = reconcileOrphanedRunningSteps_unlocked(requeued, failureMetadata);
         }
 
-        update_goal_embedding_unlocked(current_plan_.goal);
-        refresh_goal_state_embeddings_unlocked();
+        update_goal_embedding_unlocked(current_plan_.goal, &embedding_failures);
+        refresh_goal_state_embeddings_unlocked(&embedding_failures);
         if (current_plan_.working_trajectory_present) {
             current_trajectory_ = Trajectory::from_json(current_plan_.working_trajectory);
             revisions_count_ = current_plan_.working_revisions_count;
@@ -737,6 +743,8 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
             planStatusIsTerminal(current_plan_.status) &&
             current_plan_.graph_reinforced;
     }
+
+    emit_embedding_failure_events(embedding_failures);
 
     if (failClosed) {
         {
@@ -1511,7 +1519,13 @@ void ExecutiveController::handle_step_completion(const Thoth::StepResult& result
         emit_event(EventType::STEP_COMPLETED, step.step_id);
         
         lock.lock();
-        update_current_embedding_unlocked();
+        std::vector<EmbeddingFailureNotice> embedding_failures;
+        update_current_embedding_unlocked(&embedding_failures);
+        if (!embedding_failures.empty()) {
+            lock.unlock();
+            emit_embedding_failure_events(embedding_failures);
+            lock.lock();
+        }
         
         // Phase 5.6: Capture Active Set from RETRIEVAL result
         if (step.type == StepType::RETRIEVAL) {
@@ -2687,12 +2701,26 @@ void ExecutiveController::log_to_trace(const ControllerEvent& event) {
     }
 }
 
-void ExecutiveController::update_goal_embedding(const std::string& goal) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    update_goal_embedding_unlocked(goal);
+void ExecutiveController::emit_embedding_failure_events(
+    const std::vector<EmbeddingFailureNotice>& failures) {
+    for (const auto& notice : failures) {
+        emit_event(EventType::EMBEDDING_FAILED, "",
+                   {{"type", notice.type}, {"input", notice.input}});
+    }
 }
 
-void ExecutiveController::update_goal_embedding_unlocked(const std::string& goal) {
+void ExecutiveController::update_goal_embedding(const std::string& goal) {
+    std::vector<EmbeddingFailureNotice> failures;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        update_goal_embedding_unlocked(goal, &failures);
+    }
+    emit_embedding_failure_events(failures);
+}
+
+void ExecutiveController::update_goal_embedding_unlocked(
+    const std::string& goal,
+    std::vector<EmbeddingFailureNotice>* failures) {
     if (rag_ && rag_->engine) {
         nlohmann::json structured_goal;
         structured_goal["schema_version"] = 2;
@@ -2707,8 +2735,8 @@ void ExecutiveController::update_goal_embedding_unlocked(const std::string& goal
             goal_embedding_.clear();
         }
         
-        if (goal_embedding_.empty()) {
-            emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "goal"}, {"input", goal_str}});
+        if (goal_embedding_.empty() && failures) {
+            failures->push_back({"goal", goal_str});
         }
         
         rag_->setGoalEmbedding(goal_embedding_);
@@ -2716,11 +2744,16 @@ void ExecutiveController::update_goal_embedding_unlocked(const std::string& goal
 }
 
 void ExecutiveController::update_current_embedding() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    update_current_embedding_unlocked();
+    std::vector<EmbeddingFailureNotice> failures;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        update_current_embedding_unlocked(&failures);
+    }
+    emit_embedding_failure_events(failures);
 }
 
-void ExecutiveController::update_current_embedding_unlocked() {
+void ExecutiveController::update_current_embedding_unlocked(
+    std::vector<EmbeddingFailureNotice>* failures) {
     if (!rag_ || !rag_->engine) return;
 
     nlohmann::json state;
@@ -2737,14 +2770,15 @@ void ExecutiveController::update_current_embedding_unlocked() {
         current_embedding_.clear();
     }
 
-    if (current_embedding_.empty()) {
-        emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "state"}, {"input", state_str}});
+    if (current_embedding_.empty() && failures) {
+        failures->push_back({"state", state_str});
     }
 
     rag_->setCurrentEmbedding(current_embedding_);
 }
 
-void ExecutiveController::refresh_goal_state_embeddings_unlocked() {
+void ExecutiveController::refresh_goal_state_embeddings_unlocked(
+    std::vector<EmbeddingFailureNotice>* failures) {
     if (!rag_ || !rag_->engine || current_plan_.goal.empty()) {
         return;
     }
@@ -2780,11 +2814,13 @@ void ExecutiveController::refresh_goal_state_embeddings_unlocked() {
         current_embedding_.clear();
     }
 
-    if (goal_embedding_.empty()) {
-        emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "goal"}, {"input", goal_str}});
-    }
-    if (current_embedding_.empty()) {
-        emit_event(EventType::EMBEDDING_FAILED, "", {{"type", "state"}, {"input", state_str}});
+    if (failures) {
+        if (goal_embedding_.empty()) {
+            failures->push_back({"goal", goal_str});
+        }
+        if (current_embedding_.empty()) {
+            failures->push_back({"state", state_str});
+        }
     }
 
     rag_->setGoalEmbedding(goal_embedding_);
