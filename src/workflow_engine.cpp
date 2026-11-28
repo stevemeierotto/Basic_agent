@@ -22,12 +22,17 @@
 #include "../include/goal_text_utils.h"
 #include "../include/fixed_evidence_containment.h"
 #include "../include/alp_sha256.h"
-#include "../include/experience_capture.h"
 #include "../include/grag_diagnostics.h"
 #include "../include/memory.h"
 #include "../include/step_metrics_repository.h"
 #include "../include/llm_interface.h"
 #include "../include/synthesis_output_guard.h"
+#include "../include/planner_injection_config.h"
+#include "../include/plan_reuse_config.h"
+#include "../include/experience_provenance.h"
+#include "../include/experience_capture.h"
+#include "../include/grag_scorer.h"
+#include "../include/logger.h"
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -38,6 +43,292 @@
 namespace Thoth {
 
 namespace {
+
+/** Experimental synthesis EGAR path. Unset / unknown → off (production default). */
+enum class SynthesisTrajectoryInjectionMode { Off, On, Sham };
+
+SynthesisTrajectoryInjectionMode parseSynthesisTrajectoryInjectionMode() {
+    const char* raw = std::getenv("THOTH_SYNTHESIS_TRAJECTORY_INJECTION");
+    if (raw == nullptr || raw[0] == '\0') {
+        return SynthesisTrajectoryInjectionMode::Off;
+    }
+    const std::string value(raw);
+    if (value == "off") {
+        return SynthesisTrajectoryInjectionMode::Off;
+    }
+    if (value == "on") {
+        return SynthesisTrajectoryInjectionMode::On;
+    }
+    if (value == "sham") {
+        return SynthesisTrajectoryInjectionMode::Sham;
+    }
+    return SynthesisTrajectoryInjectionMode::Off;
+}
+
+const char* synthesisTrajectoryInjectionModeName(SynthesisTrajectoryInjectionMode mode) {
+    switch (mode) {
+        case SynthesisTrajectoryInjectionMode::Off: return "off";
+        case SynthesisTrajectoryInjectionMode::On: return "on";
+        case SynthesisTrajectoryInjectionMode::Sham: return "sham";
+    }
+    return "off";
+}
+
+/**
+ * Experimental FIXED-PLAN / synthesis termination control.
+ * THOTH_SYNTHESIS_STOP_ON_ANSWER=1 → pass {"\nStop."} to generateCall.
+ * Unset / any other value → empty stop list (production default).
+ * Does not alter prompts, response text, or completion classification.
+ */
+std::vector<std::string> synthesisStopSequencesFromEnv() {
+    const char* raw = std::getenv("THOTH_SYNTHESIS_STOP_ON_ANSWER");
+    if (raw == nullptr || raw[0] == '\0') {
+        return {};
+    }
+    if (std::string(raw) != "1") {
+        return {};
+    }
+    return {"\nStop."};
+}
+
+constexpr const char* kPriorSynthesisExcerptMarker =
+    "Prior synthesis (unverified experience, excerpt): ";
+
+std::string makeShamNonDiagnosticPlaceholder(std::size_t length) {
+    static constexpr const char* kToken = "SHAM_NON_DIAGNOSTIC_PLACEHOLDER ";
+    if (length == 0) {
+        return {};
+    }
+    std::string out;
+    out.reserve(length);
+    while (out.size() < length) {
+        out.append(kToken);
+    }
+    out.resize(length);
+    return out;
+}
+
+/** Keep wrapper/metadata; replace only the diagnostic excerpt body (length-matched). */
+std::string applyShamPriorSynthesisExcerpt(const std::string& formatted) {
+    const auto pos = formatted.find(kPriorSynthesisExcerptMarker);
+    if (pos == std::string::npos) {
+        return formatted;
+    }
+    const std::size_t start = pos + std::char_traits<char>::length(kPriorSynthesisExcerptMarker);
+    std::string head = formatted.substr(0, start);
+    std::string excerpt = formatted.substr(start);
+    bool trailingNewline = false;
+    if (!excerpt.empty() && excerpt.back() == '\n') {
+        trailingNewline = true;
+        excerpt.pop_back();
+    }
+    std::string sham = makeShamNonDiagnosticPlaceholder(excerpt.size());
+    if (trailingNewline) {
+        sham.push_back('\n');
+    }
+    return head + sham;
+}
+
+struct SynthesisExperienceAudit {
+    std::string mode = "off";
+    bool experience_injected = false;
+    bool experience_dropped_for_budget = false;
+    std::string skip_reason;
+    std::string trajectory_id;
+    std::string prior_goal;
+    std::string plan_origin;
+    bool learning_eligible = false;
+    float unboosted_similarity = 0.0f;
+    float min_unboosted_similarity = Thoth::PlannerTrajectory::kMinSimilarityFloor;
+    bool synthesis_included = false;
+    int synthesis_excerpt_chars = 0;
+    std::string lesson_role;
+    float success_score = 0.0f;
+    int experience_chars = 0;
+
+    nlohmann::json toJson() const {
+        return {
+            {"mode", mode},
+            {"experience_injected", experience_injected},
+            {"experience_dropped_for_budget", experience_dropped_for_budget},
+            {"skip_reason", skip_reason},
+            {"trajectory_id", trajectory_id},
+            {"prior_goal", prior_goal},
+            {"plan_origin", plan_origin},
+            {"learning_eligible", learning_eligible},
+            {"unboosted_similarity", unboosted_similarity},
+            {"min_unboosted_similarity", min_unboosted_similarity},
+            {"synthesis_included", synthesis_included},
+            {"synthesis_excerpt_chars", synthesis_excerpt_chars},
+            {"lesson_role", lesson_role},
+            {"success_score", success_score},
+            {"experience_chars", experience_chars},
+        };
+    }
+};
+
+std::string synthesisFooterText() {
+    // SYNTH-FOOTER-AB-1 temporary experimental selector. Remove after the A/B
+    // experiment closes: keep only the revised footer (default when unset).
+    // THOTH_SYNTHESIS_FOOTER_VARIANT=legacy|revised — unset and unknown → revised.
+    const char* footerVariantEnv = std::getenv("THOTH_SYNTHESIS_FOOTER_VARIANT");
+    const bool useLegacyFooter =
+        footerVariantEnv != nullptr && std::string(footerVariantEnv) == "legacy";
+    if (useLegacyFooter) {
+        return std::string(
+                   "Follow the answer format and stopping point requested in the current goal. ")
+            + "Stop when that requested answer is complete. "
+            + "Do not continue past it with extra command variations. "
+            + "When the goal requests a longer explanation, write that explanation and then stop.";
+    }
+    return std::string("Follow the answer format requested in the current goal. ")
+        + "Answer every section requested in the current goal before stopping. "
+        + "Once those sections are complete, stop. "
+        + "Do not invent additional instruction lists or rules. "
+        + "Do not add meta-commentary about satisfying the goal or meeting the requested format. "
+        + "Do not continue past the completed answer with extra elaboration, alternatives, or "
+          "command variations.";
+}
+
+/**
+ * Build optional [Prior Experience — unverified] section.
+ * Reuses planner retrieval + formatTrajectoryInjection. Does not alter ranking.
+ */
+std::string buildSynthesisExperienceSection(SynthesisTrajectoryInjectionMode mode,
+                                            const std::string& currentGoal,
+                                            const StepExecutionContext& context,
+                                            Memory* memory,
+                                            RAGPipeline* rag,
+                                            std::size_t remainingBudget,
+                                            SynthesisExperienceAudit& audit) {
+    audit.mode = synthesisTrajectoryInjectionModeName(mode);
+    audit.min_unboosted_similarity = Thoth::PlannerTrajectory::kMinSimilarityFloor;
+
+    if (mode == SynthesisTrajectoryInjectionMode::Off) {
+        audit.skip_reason = "flag_off";
+        return {};
+    }
+    if (remainingBudget == 0) {
+        audit.skip_reason = "budget";
+        audit.experience_dropped_for_budget = true;
+        return {};
+    }
+    if (!memory || !rag || !rag->engine) {
+        audit.skip_reason = "no_runtime";
+        return {};
+    }
+
+    std::vector<float> goal_embedding = context.goal_embedding;
+    if (goal_embedding.empty() || !rag->engine->acceptsStoredEmbedding(goal_embedding)) {
+        goal_embedding = rag->engine->embed(currentGoal);
+        if (!rag->engine->acceptsStoredEmbedding(goal_embedding)) {
+            goal_embedding.clear();
+        }
+    }
+    if (goal_embedding.empty()) {
+        audit.skip_reason = "no_embedding";
+        return {};
+    }
+
+    const std::string live_pin = rag->engine->makeCompatibilityId();
+    auto trajectories = memory->retrieveSimilarTrajectories(
+        goal_embedding, Thoth::PlannerInjection::kMaxTrajectoryInject, live_pin);
+    if (trajectories.empty()) {
+        audit.skip_reason = "no_match";
+        return {};
+    }
+
+    const auto& t = trajectories.front();
+    audit.trajectory_id = t.trajectory_id;
+    audit.prior_goal = t.goal;
+    audit.plan_origin = Thoth::normalizePlanOrigin(t.plan_origin);
+    audit.learning_eligible = Thoth::learningEligibleOrigin(t.plan_origin);
+    audit.success_score = t.success_score;
+    audit.lesson_role =
+        Thoth::trajectoryLessonRoleName(Thoth::classifyTrajectoryLessonRole(t.success_score));
+
+    if (!audit.learning_eligible) {
+        audit.skip_reason = "not_learning_eligible";
+        return {};
+    }
+
+    const std::string cleanedCurrent = Thoth::cleanGoalForStorage(currentGoal);
+    const std::string cleanedPrior = Thoth::cleanGoalForStorage(t.goal);
+    if (!cleanedCurrent.empty() && cleanedCurrent == cleanedPrior) {
+        audit.skip_reason = "same_goal";
+        return {};
+    }
+
+    float unboosted_similarity = 0.0f;
+    if (!goal_embedding.empty() && !t.embedding.empty()
+        && goal_embedding.size() == t.embedding.size()) {
+        unboosted_similarity = GragScorer::cosine_similarity(goal_embedding, t.embedding);
+    }
+    audit.unboosted_similarity = unboosted_similarity;
+
+    const bool include_prior_synthesis =
+        unboosted_similarity >= Thoth::PlannerTrajectory::kMinSimilarityFloor;
+    if (!include_prior_synthesis) {
+        audit.skip_reason = "below_floor";
+        return {};
+    }
+
+    std::string formatted = Thoth::formatTrajectoryInjection(
+        t.goal,
+        t.success_score,
+        t.trajectory_json,
+        true,
+        Thoth::PlannerInjection::kMaxPriorSynthesisChars);
+    const bool synthesis_included =
+        formatted.find(kPriorSynthesisExcerptMarker) != std::string::npos;
+    audit.synthesis_included = synthesis_included;
+    if (!synthesis_included) {
+        audit.skip_reason = "no_excerpt";
+        return {};
+    }
+    audit.synthesis_excerpt_chars = static_cast<int>(
+        Thoth::extractPriorSynthesisExcerpt(t.trajectory_json,
+                                            Thoth::PlannerInjection::kMaxPriorSynthesisChars)
+            .size());
+
+    if (mode == SynthesisTrajectoryInjectionMode::Sham) {
+        formatted = applyShamPriorSynthesisExcerpt(formatted);
+    }
+
+    std::ostringstream section;
+    section << "[Prior Experience — unverified]\n";
+    section << formatted;
+    if (formatted.empty() || formatted.back() != '\n') {
+        section << "\n";
+    }
+    section << "Prefer [Retrieved Context] when it conflicts with prior experience.\n";
+    section << "Prior experience is not evidence that the past diagnosis was correct.\n\n";
+    const std::string block = section.str();
+    if (block.size() > remainingBudget) {
+        audit.skip_reason = "budget";
+        audit.experience_dropped_for_budget = true;
+        audit.experience_chars = static_cast<int>(block.size());
+        return {};
+    }
+
+    audit.experience_injected = true;
+    audit.experience_chars = static_cast<int>(block.size());
+    audit.skip_reason.clear();
+    return block;
+}
+
+void logSynthesisTrajectoryInjection(const SynthesisExperienceAudit& audit) {
+    if (audit.mode == "off") {
+        return;
+    }
+    StructuredLogger::instance().log(
+        LogLevel::Info,
+        "workflow",
+        "SYNTHESIS_TRAJECTORY_INJECTION",
+        audit.experience_injected ? "Injected trajectory experience into synthesis prompt"
+                                  : "Skipped synthesis trajectory experience injection",
+        audit.toJson());
+}
 
 std::string extractToolName(const nlohmann::json& payload) {
     std::string name = payload.value("tool", "");
@@ -190,6 +481,206 @@ bool priorRetrievalContainsToken(const std::vector<PriorStepContext>& priorSteps
     return false;
 }
 
+/**
+ * Prior in-episode LLM conclusions for later LLM synthesis.
+ * Evidence budget is never reduced for this section. Empty text when there are
+ * no candidates or none fit — preserves byte-identical single-LLM prompts.
+ *
+ * delivery (overall / per entry): none | full | partial | omitted
+ */
+struct IntermediateConclusionProvenance {
+    nlohmann::json included = nlohmann::json::array();
+    std::string delivery = "none";
+    bool truncated = false;
+};
+
+std::string extractPriorLlmResponseText(const PriorStepContext& prior) {
+    if (static_cast<StepType>(prior.step_type) != StepType::LLM) {
+        return {};
+    }
+    if (!prior.result.contains("data") || !prior.result["data"].is_object()) {
+        return {};
+    }
+    const auto& data = prior.result["data"];
+    if (!data.contains("response") || !data["response"].is_string()) {
+        return {};
+    }
+    return data["response"].get<std::string>();
+}
+
+std::string buildPriorIntermediateConclusionsSection(
+    const std::vector<PriorStepContext>& priorSteps,
+    std::size_t remainingBudget,
+    IntermediateConclusionProvenance& provenance) {
+    provenance.included = nlohmann::json::array();
+    provenance.delivery = "none";
+    provenance.truncated = false;
+
+    struct Candidate {
+        std::string step_id;
+        std::string response;
+        std::string content_sha;
+    };
+    std::vector<Candidate> candidates;
+    for (const auto& prior : priorSteps) {
+        const std::string response = extractPriorLlmResponseText(prior);
+        if (response.empty()) {
+            continue;
+        }
+        candidates.push_back(
+            {prior.step_id, response, Thoth::sha256Hex(response)});
+    }
+    if (candidates.empty()) {
+        return {};
+    }
+
+    std::ostringstream header;
+    header << "[Prior Intermediate Conclusions — provisional / model-generated]\n";
+    header << "The following are earlier model conclusions from this episode. "
+              "They are provisional, model-generated information — not retrieved evidence.\n";
+    header << "When they conflict with [Retrieved Context], examine the conflict against "
+              "the available evidence and reconsider the conclusions. "
+              "Do not automatically accept either source.\n\n";
+    const std::string headerText = header.str();
+
+    auto pushOmittedAll = [&]() {
+        for (const auto& c : candidates) {
+            provenance.included.push_back({
+                {"type", "prior_llm_step"},
+                {"step_id", c.step_id},
+                {"content_sha256", c.content_sha},
+                {"delivery", "omitted"},
+                {"source_chars", static_cast<int>(c.response.size())},
+                {"delivered_chars", 0},
+            });
+        }
+        provenance.delivery = "omitted";
+        provenance.truncated = false;
+    };
+
+    if (remainingBudget == 0 || headerText.size() > remainingBudget) {
+        pushOmittedAll();
+        return {};
+    }
+
+    std::ostringstream body;
+    std::size_t used = headerText.size();
+    bool anyFull = false;
+    bool anyPartial = false;
+    bool anyOmitted = false;
+    bool stopAccepting = false;
+
+    for (const auto& c : candidates) {
+        if (stopAccepting) {
+            provenance.included.push_back({
+                {"type", "prior_llm_step"},
+                {"step_id", c.step_id},
+                {"content_sha256", c.content_sha},
+                {"delivery", "omitted"},
+                {"source_chars", static_cast<int>(c.response.size())},
+                {"delivered_chars", 0},
+            });
+            anyOmitted = true;
+            continue;
+        }
+
+        std::ostringstream block;
+        block << "--- prior_step:" << c.step_id << " (provisional) ---\n";
+        block << c.response;
+        if (!c.response.empty() && c.response.back() != '\n') {
+            block << "\n";
+        }
+        block << "\n";
+        const std::string fullPiece = block.str();
+
+        if (used + fullPiece.size() <= remainingBudget) {
+            body << fullPiece;
+            used += fullPiece.size();
+            provenance.included.push_back({
+                {"type", "prior_llm_step"},
+                {"step_id", c.step_id},
+                {"content_sha256", c.content_sha},
+                {"delivery", "full"},
+                {"source_chars", static_cast<int>(c.response.size())},
+                {"delivered_chars", static_cast<int>(c.response.size())},
+            });
+            anyFull = true;
+            continue;
+        }
+
+        // Partial: emit as much of this conclusion as fits (header line + body).
+        static constexpr const char* kTruncMarker = "\n...(truncated)...\n";
+        const std::string linePrefix =
+            std::string("--- prior_step:") + c.step_id + " (provisional) ---\n";
+        if (used + linePrefix.size() + std::char_traits<char>::length(kTruncMarker) + 1
+            > remainingBudget) {
+            provenance.included.push_back({
+                {"type", "prior_llm_step"},
+                {"step_id", c.step_id},
+                {"content_sha256", c.content_sha},
+                {"delivery", "omitted"},
+                {"source_chars", static_cast<int>(c.response.size())},
+                {"delivered_chars", 0},
+            });
+            anyOmitted = true;
+            stopAccepting = true;
+            continue;
+        }
+
+        const std::size_t room = remainingBudget - used - linePrefix.size()
+            - std::char_traits<char>::length(kTruncMarker);
+        std::string delivered = c.response.substr(0, room);
+        std::ostringstream partialBlock;
+        partialBlock << linePrefix << delivered << kTruncMarker;
+        const std::string piece = partialBlock.str();
+        if (used + piece.size() > remainingBudget || delivered.empty()) {
+            provenance.included.push_back({
+                {"type", "prior_llm_step"},
+                {"step_id", c.step_id},
+                {"content_sha256", c.content_sha},
+                {"delivery", "omitted"},
+                {"source_chars", static_cast<int>(c.response.size())},
+                {"delivered_chars", 0},
+            });
+            anyOmitted = true;
+            stopAccepting = true;
+            continue;
+        }
+
+        body << piece;
+        used += piece.size();
+        provenance.included.push_back({
+            {"type", "prior_llm_step"},
+            {"step_id", c.step_id},
+            {"content_sha256", c.content_sha},
+            {"delivery", "partial"},
+            {"source_chars", static_cast<int>(c.response.size())},
+            {"delivered_chars", static_cast<int>(delivered.size())},
+        });
+        anyPartial = true;
+        provenance.truncated = true;
+        stopAccepting = true; // no room for further conclusions after a partial
+    }
+
+    const std::string bodyText = body.str();
+    if (bodyText.empty()) {
+        // Header alone is not useful; treat as full omit (rebuild clean omit list).
+        provenance.included = nlohmann::json::array();
+        pushOmittedAll();
+        return {};
+    }
+
+    if (anyPartial || (anyFull && anyOmitted)) {
+        provenance.delivery = "partial";
+    } else if (anyFull && !anyOmitted && !anyPartial) {
+        provenance.delivery = "full";
+    } else {
+        provenance.delivery = "partial";
+    }
+
+    return headerText + bodyText;
+}
+
 std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorSteps,
                                   std::size_t maxChars,
                                   bool* truncatedOut,
@@ -259,11 +750,13 @@ std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorStep
 std::string buildLLMSynthesisPrompt(const PlanStep& step,
                                     const StepExecutionContext& context,
                                     Config* config,
+                                    Memory* memory,
+                                    RAGPipeline* rag,
                                     bool* contextTruncatedOut,
                                     std::vector<std::string>* includedContentSha256Out,
-                                    nlohmann::json* includedEvidenceOut) {
-    std::ostringstream prompt;
-
+                                    SynthesisExperienceAudit* experienceAuditOut,
+                                    nlohmann::json* includedEvidenceOut,
+                                    IntermediateConclusionProvenance* intermediateOut) {
     std::string goal = context.goal;
     if (!goal.empty()) {
         auto [cleanGoal, _] = Thoth::splitPlanReuseInjection(goal);
@@ -281,8 +774,9 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         instruction = "Synthesize a concise answer for the goal using the retrieved context.";
     }
 
+    std::ostringstream goalPart;
     if (!goal.empty()) {
-        prompt << "Goal: " << goal << "\n\n";
+        goalPart << "Goal: " << goal << "\n\n";
     }
 
     std::size_t maxContext = Thoth::RuntimeLatency::kDefaultSynthesisMaxContextChars;
@@ -290,23 +784,63 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         maxContext = static_cast<std::size_t>(config->synthesis_max_context_chars);
     }
     bool truncated = false;
+    // Evidence budget unchanged: never shrink retrieved context to make room for experience.
     const std::string retrieved = buildRetrievedContext(
         context.prior_steps, maxContext, &truncated, includedContentSha256Out, includedEvidenceOut);
     if (contextTruncatedOut) {
         *contextTruncatedOut = truncated;
     }
+
+    std::ostringstream retrievedPart;
     if (!retrieved.empty()) {
-        prompt << "[Retrieved Context]\n" << retrieved;
+        retrievedPart << "[Retrieved Context]\n" << retrieved;
     } else {
-        prompt << "[Retrieved Context]\nNo relevant documents found.\n\n";
+        retrievedPart << "[Retrieved Context]\nNo relevant documents found.\n\n";
     }
 
-    prompt << "[Task]\n" << instruction << "\n\n";
-    prompt << "Respond in natural language. Do not emit JSON or tool calls.\n";
-    prompt << "Follow the answer format and stopping point requested in the current goal. ";
-    prompt << "Stop when that requested answer is complete. ";
-    prompt << "Do not continue past it with extra command variations. ";
-    prompt << "When the goal requests a longer explanation, write that explanation and then stop.";
+    std::ostringstream taskFooterPart;
+    taskFooterPart << "[Task]\n" << instruction << "\n\n";
+    taskFooterPart << "Respond in natural language. Do not emit JSON or tool calls.\n";
+    taskFooterPart << synthesisFooterText();
+
+    const std::string goalText = goalPart.str();
+    const std::string retrievedText = retrievedPart.str();
+    const std::string taskFooterText = taskFooterPart.str();
+    const std::size_t baseBytes = goalText.size() + retrievedText.size() + taskFooterText.size();
+
+    // Intermediate conclusions consume leftover budget after evidence; never shrink retrieval.
+    IntermediateConclusionProvenance intermediateProv;
+    const std::size_t remainingAfterBase =
+        (maxContext > baseBytes) ? (maxContext - baseBytes) : 0;
+    const std::string intermediateText = buildPriorIntermediateConclusionsSection(
+        context.prior_steps, remainingAfterBase, intermediateProv);
+    if (intermediateOut) {
+        *intermediateOut = intermediateProv;
+    }
+
+    SynthesisExperienceAudit audit;
+    audit.mode = synthesisTrajectoryInjectionModeName(parseSynthesisTrajectoryInjectionMode());
+    std::string experienceText;
+    const auto mode = parseSynthesisTrajectoryInjectionMode();
+    if (mode == SynthesisTrajectoryInjectionMode::Off) {
+        audit.mode = "off";
+        audit.skip_reason = "flag_off";
+    } else {
+        const std::size_t usedByIntermediate = intermediateText.size();
+        const std::size_t remaining =
+            (remainingAfterBase > usedByIntermediate)
+                ? (remainingAfterBase - usedByIntermediate)
+                : 0;
+        experienceText = buildSynthesisExperienceSection(
+            mode, goal, context, memory, rag, remaining, audit);
+    }
+    logSynthesisTrajectoryInjection(audit);
+    if (experienceAuditOut) {
+        *experienceAuditOut = audit;
+    }
+
+    std::ostringstream prompt;
+    prompt << goalText << retrievedText << intermediateText << experienceText << taskFooterText;
     return prompt.str();
 }
 
@@ -755,8 +1289,19 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
         bool contextTruncated = false;
         std::vector<std::string> includedContentSha256;
         nlohmann::json includedEvidence = nlohmann::json::array();
+        SynthesisExperienceAudit experienceAudit;
+        IntermediateConclusionProvenance intermediateProv;
         const std::string prompt = buildLLMSynthesisPrompt(
-            step, context, config_, &contextTruncated, &includedContentSha256, &includedEvidence);
+            step,
+            context,
+            config_,
+            memory_.get(),
+            ragPipeline_.get(),
+            &contextTruncated,
+            &includedContentSha256,
+            &experienceAudit,
+            &includedEvidence,
+            &intermediateProv);
         if (prompt.empty()) {
             result.success = false;
             result.error_message = "Empty LLM synthesis prompt";
@@ -789,10 +1334,16 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
                 {"status", "success"},
                 {"synthesis_prompt_chars", static_cast<int>(prompt.size())},
                 {"synthesis_context_truncated", contextTruncated},
+                {"finish_reason", "stop"},
+                {"synthesis_output_incomplete", false},
                 {"cm1_included_content_sha256", includedContentSha256},
                 {"cm1_included_in_synthesis_available", true},
                 {"included_evidence", includedEvidence},
+                {"included_intermediate_conclusions", intermediateProv.included},
+                {"intermediate_conclusions_delivery", intermediateProv.delivery},
+                {"intermediate_conclusions_truncated", intermediateProv.truncated},
                 {"conclusion_kind", "model_generated"},
+                {"synthesis_trajectory_injection", experienceAudit.toJson()},
                 {"data", {{"response", "Mock LLM synthesis for tests"},
                           {"prompt_chars", prompt.size()},
                           {"synthesis_prompt", prompt}}}};
@@ -818,19 +1369,28 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
         call.session_id = context.session_id;
         call.plan_id = planId;
         call.call_type = "synthesis";
-        const Thoth::GenerationOutcome generated = llm_->generateCall(prompt, numPredict, {}, call);
+        const std::vector<std::string> synthesis_stops = synthesisStopSequencesFromEnv();
+        const Thoth::GenerationOutcome generated =
+            llm_->generateCall(prompt, numPredict, synthesis_stops, call);
         Thoth::GenerationRecordFields fields;
         fields.associated_generation_id = generated.generation_id;
         fields.context_overflow = Thoth::reportedContextOverflow(generated);
         fields.synthesis_observed_empty =
             generated.ok && generated.provider_usage_reported && generated.text.empty();
         Thoth::GenerationCallLog::append(generated, fields);
+        const bool synthesisOutputIncomplete = (generated.finish_reason == "length");
         const std::string response = generated.ok ? generated.text
                                                    : std::string("Assistant: [Error] ") + generated.error;
         if (response.empty() || llmResponseIsError(response)) {
             result.success = false;
             result.error_message = response.empty() ? "LLM returned an empty response" : response;
-            result.data = {{"status", "error"}, {"error_message", result.error_message}};
+            result.data = {{"status", "error"},
+                           {"error_message", result.error_message},
+                           {"generation_id", generated.generation_id},
+                           {"synthesis_prompt_chars", static_cast<int>(prompt.size())},
+                           {"synthesis_context_truncated", contextTruncated},
+                           {"finish_reason", generated.finish_reason},
+                           {"synthesis_output_incomplete", synthesisOutputIncomplete}};
             return result;
         }
 
@@ -841,7 +1401,9 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
                            {"error_message", result.error_message},
                            {"generation_id", generated.generation_id},
                            {"synthesis_prompt_chars", static_cast<int>(prompt.size())},
-                           {"synthesis_context_truncated", contextTruncated}};
+                           {"synthesis_context_truncated", contextTruncated},
+                           {"finish_reason", generated.finish_reason},
+                           {"synthesis_output_incomplete", synthesisOutputIncomplete}};
             return result;
         }
 
@@ -850,11 +1412,17 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
             {"status", "success"},
             {"synthesis_prompt_chars", static_cast<int>(prompt.size())},
             {"synthesis_context_truncated", contextTruncated},
+            {"finish_reason", generated.finish_reason},
+            {"synthesis_output_incomplete", synthesisOutputIncomplete},
             {"generation_id", generated.generation_id},
             {"cm1_included_content_sha256", includedContentSha256},
             {"cm1_included_in_synthesis_available", true},
             {"included_evidence", includedEvidence},
+            {"included_intermediate_conclusions", intermediateProv.included},
+            {"intermediate_conclusions_delivery", intermediateProv.delivery},
+            {"intermediate_conclusions_truncated", intermediateProv.truncated},
             {"conclusion_kind", "model_generated"},
+            {"synthesis_trajectory_injection", experienceAudit.toJson()},
             {"data", {{"response", response}, {"prompt_chars", prompt.size()}}}};
     } catch (const std::exception& e) {
         result.success = false;
