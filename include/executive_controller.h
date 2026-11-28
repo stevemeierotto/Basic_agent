@@ -335,6 +335,7 @@ protected:
     int retrieved_chunk_count_ = 0;
     int synthesis_prompt_chars_ = 0;
     bool synthesis_context_truncated_ = false;
+    bool synthesis_output_incomplete_ = false;
     std::int64_t planning_tokens_ = 0;
     std::int64_t planning_tokens_at_resume_ = 0;
     std::int64_t token_base_prompt_ = 0;

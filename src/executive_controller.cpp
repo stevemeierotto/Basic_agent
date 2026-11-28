@@ -3238,6 +3238,7 @@ void ExecutiveController::reset_goal_metrics_unlocked() {
     retrieved_chunk_count_ = 0;
     synthesis_prompt_chars_ = 0;
     synthesis_context_truncated_ = false;
+    synthesis_output_incomplete_ = false;
     planning_tokens_ = 0;
     if (llm_interface_) {
         llm_interface_->resetSessionTokenUsage();
@@ -3297,6 +3298,10 @@ void ExecutiveController::record_step_metrics_unlocked(const PlanStep& step, con
             result.data["synthesis_context_truncated"].is_boolean()) {
             synthesis_context_truncated_ = result.data["synthesis_context_truncated"].get<bool>();
         }
+        if (result.data.contains("synthesis_output_incomplete") &&
+            result.data["synthesis_output_incomplete"].is_boolean()) {
+            synthesis_output_incomplete_ = result.data["synthesis_output_incomplete"].get<bool>();
+        }
     }
 }
 
@@ -3334,6 +3339,7 @@ void ExecutiveController::sync_goal_metrics_checkpoint_unlocked() {
     metrics.grag_routing_mode = last_grag_routing_mode_;
     metrics.synthesis_prompt_chars = synthesis_prompt_chars_;
     metrics.synthesis_context_truncated = synthesis_context_truncated_;
+    metrics.synthesis_output_incomplete = synthesis_output_incomplete_;
     metrics.planning_tokens = planning_tokens_;
     metrics.prompt_tokens = token_base_prompt_ + session.prompt_tokens;
     metrics.completion_tokens = token_base_completion_ + session.completion_tokens;
@@ -3358,6 +3364,7 @@ void ExecutiveController::restore_goal_metrics_unlocked() {
         retrieved_chunk_count_ = 0;
         synthesis_prompt_chars_ = 0;
         synthesis_context_truncated_ = false;
+        synthesis_output_incomplete_ = false;
         planning_tokens_ = 0;
         planning_tokens_at_resume_ = 0;
         token_base_prompt_ = 0;
@@ -3389,6 +3396,7 @@ void ExecutiveController::restore_goal_metrics_unlocked() {
     last_grag_routing_mode_ = metrics.grag_routing_mode;
     synthesis_prompt_chars_ = metrics.synthesis_prompt_chars;
     synthesis_context_truncated_ = metrics.synthesis_context_truncated;
+    synthesis_output_incomplete_ = metrics.synthesis_output_incomplete;
     planning_tokens_ = metrics.planning_tokens;
     planning_tokens_at_resume_ = metrics.planning_tokens;
     token_base_prompt_ = metrics.prompt_tokens;
@@ -3470,6 +3478,7 @@ nlohmann::json ExecutiveController::goal_cognitive_metrics_payload_unlocked(
         record.synthesis_tokens = std::max<std::int64_t>(0, metrics.total_tokens - metrics.planning_tokens);
         record.synthesis_prompt_chars = metrics.synthesis_prompt_chars;
         record.synthesis_context_truncated = metrics.synthesis_context_truncated;
+        record.synthesis_output_incomplete = metrics.synthesis_output_incomplete;
         record.c64_window_id = c64_window_id_;
         record.c64_protocol_version = c64_protocol_version_;
         record.c64_metric_schema_version = c64_metric_schema_version_;

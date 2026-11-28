@@ -166,6 +166,7 @@ nlohmann::json Plan::to_json() const {
             {"grag_routing_mode", goal_metrics.grag_routing_mode},
             {"synthesis_prompt_chars", goal_metrics.synthesis_prompt_chars},
             {"synthesis_context_truncated", goal_metrics.synthesis_context_truncated},
+            {"synthesis_output_incomplete", goal_metrics.synthesis_output_incomplete},
             {"planning_tokens", goal_metrics.planning_tokens},
             {"prompt_tokens", goal_metrics.prompt_tokens},
             {"completion_tokens", goal_metrics.completion_tokens},
@@ -248,6 +249,8 @@ Plan Plan::from_json(const nlohmann::json& j) {
         plan.goal_metrics.grag_routing_mode = metrics.value("grag_routing_mode", "");
         plan.goal_metrics.synthesis_prompt_chars = metrics.value("synthesis_prompt_chars", 0);
         plan.goal_metrics.synthesis_context_truncated = metrics.value("synthesis_context_truncated", false);
+        plan.goal_metrics.synthesis_output_incomplete =
+            metrics.value("synthesis_output_incomplete", false);
         plan.goal_metrics.planning_tokens = metrics.value("planning_tokens", static_cast<std::int64_t>(0));
         plan.goal_metrics.prompt_tokens = metrics.value("prompt_tokens", static_cast<std::int64_t>(0));
         plan.goal_metrics.completion_tokens = metrics.value("completion_tokens", static_cast<std::int64_t>(0));

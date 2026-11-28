@@ -232,6 +232,7 @@ nlohmann::json CognitiveMetricsLogger::toJson(const GoalCognitiveMetricsRecord& 
         json["synthesis_tokens"] = record.synthesis_tokens;
         json["synthesis_prompt_chars"] = record.synthesis_prompt_chars;
         json["synthesis_context_truncated"] = record.synthesis_context_truncated;
+        json["synthesis_output_incomplete"] = record.synthesis_output_incomplete;
     }
     if (record.emit_available_counters) {
         json["available_counters"] = {

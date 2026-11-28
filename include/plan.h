@@ -102,6 +102,8 @@ struct GoalMetricsCheckpoint {
     std::string grag_routing_mode;
     int synthesis_prompt_chars = 0;
     bool synthesis_context_truncated = false;
+    /** True when the last LLM synthesis finished with provider finish_reason=length. */
+    bool synthesis_output_incomplete = false;
     int64_t planning_tokens = 0;
     int64_t prompt_tokens = 0;
     int64_t completion_tokens = 0;
