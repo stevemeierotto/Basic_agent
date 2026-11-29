@@ -128,6 +128,11 @@ struct Plan {
     // replacement plan. The stored status stays ACTIVE until that plan exists.
     bool reflection_pending = false;
     int reflection_count = 0;
+    /**
+     * Slice C / reflection: why a successor is pending.
+     * "" | "mechanical_reflection" | "assessment_guided". Durable on checkpoint.
+     */
+    std::string continuation_reason;
     // Absent on plans saved before reflection recovery. When present, resume
     // uses this value instead of recalculating the reflection sentence.
     bool recorded_trajectory_score_present = false;

@@ -55,6 +55,11 @@ Config::Config()
         } catch (...) {
         }
     }
+    if (const char* sliceC = std::getenv("THOTH_ASSESSMENT_GUIDED_CONTINUATION")) {
+        enable_assessment_guided_continuation =
+            (std::string(sliceC) == "1" || std::string(sliceC) == "true"
+             || std::string(sliceC) == "TRUE" || std::string(sliceC) == "on");
+    }
     applyEnvironmentOverrides();
 }
 
@@ -66,6 +71,11 @@ void Config::applyEnvironmentOverrides() {
         embedding_model = envEmbed;
     } else if (const char* envEmbed = std::getenv("OLLAMA_EMBED_MODEL"); envEmbed && *envEmbed) {
         embedding_model = envEmbed;
+    }
+    if (const char* sliceC = std::getenv("THOTH_ASSESSMENT_GUIDED_CONTINUATION")) {
+        enable_assessment_guided_continuation =
+            (std::string(sliceC) == "1" || std::string(sliceC) == "true"
+             || std::string(sliceC) == "TRUE" || std::string(sliceC) == "on");
     }
 }
 
@@ -123,6 +133,9 @@ bool Config::loadFromJson(const std::string& path) {
     if (j.contains("synthesis_num_predict")) synthesis_num_predict = j["synthesis_num_predict"];
     if (j.contains("max_parallel_retrieval")) max_parallel_retrieval = j["max_parallel_retrieval"];
     if (j.contains("enable_retrieval_prefetch")) enable_retrieval_prefetch = j["enable_retrieval_prefetch"];
+    if (j.contains("enable_assessment_guided_continuation")) {
+        enable_assessment_guided_continuation = j["enable_assessment_guided_continuation"];
+    }
     if (j.contains("enable_episodic_evaluation_publication")) {
         enable_episodic_evaluation_publication = j["enable_episodic_evaluation_publication"];
     }
@@ -191,6 +204,7 @@ bool Config::saveToJson(const std::string& path) const {
     j["synthesis_num_predict"] = synthesis_num_predict;
     j["max_parallel_retrieval"] = max_parallel_retrieval;
     j["enable_retrieval_prefetch"] = enable_retrieval_prefetch;
+    j["enable_assessment_guided_continuation"] = enable_assessment_guided_continuation;
     j["enable_episodic_evaluation_publication"] = enable_episodic_evaluation_publication;
     j["enable_episodic_pipeline_telemetry"] = enable_episodic_pipeline_telemetry;
     j["enable_episode_replay_subscriber"] = enable_episode_replay_subscriber;

@@ -161,6 +161,12 @@ public:
     // Edges plus the active-plan marker, or neither.
     bool commitReinforcedPlan(const std::vector<Thoth::MemoryRepository::Edge>& edges,
                               const Thoth::MemoryRepository::ActivePlanRecord& plan);
+    // Atomic continuation handoff: durable successor active plan (+ optional cognate)
+    // and predecessor retirement, or neither. Reuses repository begin/commit/rollback.
+    bool commitContinuationHandoff(
+        const Thoth::MemoryRepository::ActivePlanRecord& successor,
+        const std::string& predecessor_plan_id,
+        const CognatePlanRecord* successor_cognate = nullptr);
     // Existing aging formulas plus the history-aging marker, or neither.
     bool commitHistoryStoreAging(const Thoth::MemoryRepository::ActivePlanRecord& plan,
                                  const std::string* metrics_payload = nullptr);
@@ -237,6 +243,15 @@ public:
 
     /** Test hook: next N storeActivePlan calls fail (decrements per attempt). */
     void failNextActivePlanStoresForTests(int count = 1);
+
+    /** Test hook: next commitContinuationHandoff fails before any durable write. */
+    void failNextContinuationHandoffBeforeStoreForTests();
+
+    /**
+     * Test hook: next commitContinuationHandoff stores the successor inside the
+     * transaction then rolls back before predecessor retirement / commit.
+     */
+    void failNextContinuationHandoffAfterSuccessorStoreForTests();
 
     std::shared_ptr<Thoth::MemoryRepository> getRepo() const;
 
@@ -318,4 +333,6 @@ private:
     std::vector<TrajectoryIndexEntry> trajectory_index_; // Phase 7.7
     bool fail_next_trajectory_save_for_tests_ = false;
     int fail_next_active_plan_store_count_ = 0;
+    bool fail_next_continuation_handoff_before_store_ = false;
+    bool fail_next_continuation_handoff_after_store_ = false;
 };

@@ -70,9 +70,14 @@ std::string assemblePlannerPrompt(const std::string& rules,
                                    const std::string& strategy_context,
                                    const std::string& past_experience,
                                    std::size_t totalBudget,
-                                   Thoth::PlannerPromptMetrics* metrics) {
+                                   Thoth::PlannerPromptMetrics* metrics,
+                                   const std::string& continuation_core_context = "") {
     const std::string rulesBlock = "Rules:\n" + rules;
     const std::string schemaBlock = "Schema:\n" + schema;
+    std::string continuationBlock;
+    if (!continuation_core_context.empty()) {
+        continuationBlock = "Continuation Context:\n" + continuation_core_context;
+    }
 
     std::ostringstream experience;
     if (!strategy_context.empty()) {
@@ -85,8 +90,13 @@ std::string assemblePlannerPrompt(const std::string& rules,
         experience << past_experience;
     }
 
-    const std::size_t coreBytes = rulesBlock.size() + 2 + schemaBlock.size() + 2 + goalBlock.size() + 2;
+    // Rules/Schema/Goal/Continuation are protected core — never experience-dropped.
+    const std::size_t coreBytes =
+        rulesBlock.size() + 2 + schemaBlock.size() + 2 + goalBlock.size() + 2
+        + (continuationBlock.empty() ? 0 : (continuationBlock.size() + 2));
     const bool coreExceedsBudget = coreBytes > totalBudget;
+    const bool continuationUndeliverable =
+        !continuation_core_context.empty() && coreExceedsBudget;
     const std::size_t experienceBudget =
         (coreExceedsBudget || coreBytes >= totalBudget) ? 0 : (totalBudget - coreBytes);
     std::string experienceBlock = experience.str();
@@ -98,9 +108,11 @@ std::string assemblePlannerPrompt(const std::string& rules,
         experienceBlock = Thoth::capInjectionText(experienceBlock, experienceBudget);
     }
 
-    // Rules/Schema/Goal are never truncated here — even when core exceeds budget.
     std::ostringstream prompt;
     prompt << rulesBlock << "\n\n" << schemaBlock << "\n\n" << goalBlock;
+    if (!continuationBlock.empty() && !continuationUndeliverable) {
+        prompt << "\n\n" << continuationBlock;
+    }
     if (!experienceBlock.empty()) {
         prompt << "\n\n" << experienceBlock;
     }
@@ -109,12 +121,14 @@ std::string assemblePlannerPrompt(const std::string& rules,
         metrics->rules_bytes = rulesBlock.size();
         metrics->schema_bytes = schemaBlock.size();
         metrics->goal_bytes = goalBlock.size();
+        metrics->continuation_bytes = continuation_core_context.size();
         metrics->strategy_bytes = strategy_context.size();
         metrics->trajectory_bytes = past_experience.size();
         metrics->plan_reuse_bytes = 0;
         metrics->total_bytes = prompt.str().size();
         metrics->experience_dropped = experienceDropped;
         metrics->core_exceeds_budget = coreExceedsBudget;
+        metrics->continuation_context_undeliverable = continuationUndeliverable;
     }
 
     return prompt.str();
@@ -502,7 +516,8 @@ std::string PromptFactory::buildRagQueryPrompt(const std::string& query) {
 std::string PromptFactory::buildPlanPrompt(const std::string& goal,
                                             const std::string& strategy_context,
                                             const std::string& past_experience,
-                                            Thoth::PlannerPromptMetrics* metrics) {
+                                            Thoth::PlannerPromptMetrics* metrics,
+                                            const std::string& continuation_core_context) {
     const std::string templateStr = loadTemplate("plan_generation.tmpl", kDefaultPlanGenerationTemplate);
 
     std::string rules = extractSection(templateStr, "Rules:\n", "Schema:\n");
@@ -516,8 +531,12 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
 
     applyRulesSchemaSoftThresholds(rules, schema, metrics);
 
+    // Goal text is capped independently; continuation is separate protected core.
     const std::string cappedGoal = Thoth::capInjectionText(goal, Thoth::PlannerInjection::kMaxGoalChars);
     const std::string goalBlock = "Goal: " + cappedGoal;
+    // Cap continuation briefly but keep it mandatory — undeliverable if still over core budget.
+    const std::string cappedContinuation = Thoth::capInjectionText(
+        continuation_core_context, Thoth::PlannerInjection::kMaxGoalChars);
 
     const std::string cappedStrategy =
         Thoth::capInjectionText(strategy_context, Thoth::PlannerInjection::kMaxStrategyContextChars);
@@ -525,7 +544,8 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
         Thoth::capInjectionText(past_experience, Thoth::PlannerInjection::kMaxTrajectoryChars);
 
     const size_t budget = std::max(config.maxContextLength, Thoth::PlannerInjection::kMinPlanPromptBudget);
-    return assemblePlannerPrompt(rules, schema, goalBlock, cappedStrategy, cappedPast, budget, metrics);
+    return assemblePlannerPrompt(
+        rules, schema, goalBlock, cappedStrategy, cappedPast, budget, metrics, cappedContinuation);
 }
 
 std::string PromptFactory::buildRevisionPrompt(const std::string& goal,

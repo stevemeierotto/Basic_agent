@@ -73,6 +73,12 @@ public:
     /** C7 Phase 3: start RETRIEVAL when only one RUNNING dependency remains. */
     bool enable_retrieval_prefetch = true;
 
+    /**
+     * EGAR Slice C: assessment-guided continuation after durable Stage 2
+     * (default OFF). Env: THOTH_ASSESSMENT_GUIDED_CONTINUATION=1.
+     */
+    bool enable_assessment_guided_continuation = false;
+
     /** E2-C2: publish EpisodeCompleted to event channel (default OFF). */
     bool enable_episodic_evaluation_publication = false;
 

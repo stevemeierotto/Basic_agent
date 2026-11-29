@@ -94,10 +94,17 @@ public:
 
     std::string buildRagQueryPrompt(const std::string& query);
 
+    /**
+     * @param continuation_core_context Slice C mandatory brief. Empty = none.
+     *        Delivered as protected core (not optional experience). If non-empty
+     *        and core cannot hold it, metrics.continuation_context_undeliverable
+     *        is set and the returned prompt must not be used for silent planning.
+     */
     std::string buildPlanPrompt(const std::string& goal,
                                 const std::string& strategy_context,
                                 const std::string& past_experience,
-                                Thoth::PlannerPromptMetrics* metrics = nullptr);
+                                Thoth::PlannerPromptMetrics* metrics = nullptr,
+                                const std::string& continuation_core_context = "");
 
     std::string buildRevisionPrompt(const std::string& goal,
                                     const std::string& existing_plan_json,

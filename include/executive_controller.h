@@ -28,6 +28,7 @@
 #include "constraint_checker.h"
 #include "trajectory_builder.h"
 #include "reflection_utils.h"
+#include "assessment_continuation.h"
 #include "benchmark_environment.h"
 #include "episode_events.h"
 #include "episodic_learning_eval.h"
@@ -175,6 +176,7 @@ protected:
     friend class ScientificExecutionMode;
     friend struct ExecutiveControllerP0TestAccess;
     friend struct ExecutiveControllerSliceBTestAccess;
+    friend struct ExecutiveControllerSliceCTestAccess;
     std::string state_to_name(ControllerState state) const;
     void transition_to_unlocked(ControllerState new_state);
 
@@ -246,6 +248,17 @@ protected:
     };
 
     void continue_pending_reflection(ForegroundAdmission* admission = nullptr);
+    /** Slice C: classify durable Stage 2; latch assessment continuation if actionable. */
+    bool try_begin_assessment_continuation_unlocked(float score, nlohmann::json* replan_meta);
+    /** Clear continuation latch and fail the attempt without leaving a pending loop. */
+    void fail_continuation_cleanly_unlocked(const std::string& reason, float score);
+    Thoth::AssessmentContinuation::CapabilityContext assessment_capability_context_unlocked() const;
+    Thoth::AssessmentContinuation::Classification
+    classify_assessment_continuation_unlocked() const;
+    std::string build_continuation_brief_unlocked(
+        const Thoth::AssessmentContinuation::Classification& classification) const;
+    bool assessment_continuation_enabled_unlocked() const;
+    bool defer_history_aging_for_assessment_unlocked() const;
     /** Caller holds mutex_. The new loop drops the admission count on exit. */
     bool start_admitted_loop_unlocked(ForegroundAdmission& admission,
                                       bool honor_stop,

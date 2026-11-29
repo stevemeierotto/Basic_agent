@@ -66,6 +66,8 @@ struct PlannerPromptMetrics {
     std::size_t rules_bytes = 0;
     std::size_t schema_bytes = 0;
     std::size_t goal_bytes = 0;
+    /** Slice C mandatory continuation brief (core; never experience-dropped). */
+    std::size_t continuation_bytes = 0;
     std::size_t strategy_bytes = 0;
     std::size_t trajectory_bytes = 0;
     std::size_t plan_reuse_bytes = 0;
@@ -73,8 +75,13 @@ struct PlannerPromptMetrics {
     bool experience_dropped = false;
     bool rules_soft_threshold_exceeded = false;
     bool schema_soft_threshold_exceeded = false;
-    /** True when Rules+Schema+Goal blocks alone exceed the assembly budget. */
+    /** True when Rules+Schema+Goal[+continuation] blocks alone exceed the assembly budget. */
     bool core_exceeds_budget = false;
+    /**
+     * True when a non-empty mandatory continuation brief was requested but could
+     * not fit in protected core (fail closed — do not plan without it).
+     */
+    bool continuation_context_undeliverable = false;
 };
 
 } // namespace Thoth

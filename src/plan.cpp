@@ -129,6 +129,9 @@ nlohmann::json Plan::to_json() const {
     j["graph_reinforced"] = graph_reinforced;
     j["reflection_pending"] = reflection_pending;
     j["reflection_count"] = reflection_count;
+    if (!continuation_reason.empty()) {
+        j["continuation_reason"] = continuation_reason;
+    }
     if (recorded_trajectory_score_present) {
         j["recorded_trajectory_score"] = recorded_trajectory_score;
     }
@@ -204,6 +207,9 @@ Plan Plan::from_json(const nlohmann::json& j) {
     }
     if (j.contains("reflection_count") && j["reflection_count"].is_number_integer()) {
         plan.reflection_count = j["reflection_count"].get<int>();
+    }
+    if (j.contains("continuation_reason") && j["continuation_reason"].is_string()) {
+        plan.continuation_reason = j["continuation_reason"].get<std::string>();
     }
     if (j.contains("recorded_trajectory_score") && j["recorded_trajectory_score"].is_number()) {
         plan.recorded_trajectory_score_present = true;

@@ -73,6 +73,8 @@ public:
     ~LLMPlanner() override = default;
 
     Plan create_plan(const std::string& goal) override;
+    Plan create_plan(const std::string& goal,
+                     const std::string& continuation_core_context) override;
     Plan revise_plan(const Plan& existing_plan,
                      const nlohmann::json& step_result) override;
 

@@ -255,6 +255,11 @@ std::string LLMPlanner::generate_uuid() {
 }
 
 Plan LLMPlanner::create_plan(const std::string& goal) {
+    return create_plan(goal, std::string());
+}
+
+Plan LLMPlanner::create_plan(const std::string& goal,
+                             const std::string& continuation_core_context) {
     Plan plan;
     plan.plan_id = generate_uuid();
     plan.goal = goal;
@@ -379,7 +384,8 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
 
     Thoth::PlannerPromptMetrics prompt_metrics;
     std::string prompt = prompt_factory_->buildPlanPrompt(
-        prompt_goal, strategy_context, past_experience, &prompt_metrics);
+        prompt_goal, strategy_context, past_experience, &prompt_metrics,
+        continuation_core_context);
     if (plan_reuse_in_goal) {
         prompt_metrics.plan_reuse_bytes = reuse_block.size();
     }
@@ -394,6 +400,7 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
             {"rules_bytes", prompt_metrics.rules_bytes},
             {"schema_bytes", prompt_metrics.schema_bytes},
             {"goal_bytes", prompt_metrics.goal_bytes},
+            {"continuation_bytes", prompt_metrics.continuation_bytes},
             {"strategy_bytes", prompt_metrics.strategy_bytes},
             {"trajectory_bytes", prompt_metrics.trajectory_bytes},
             {"plan_reuse_bytes", prompt_metrics.plan_reuse_bytes},
@@ -402,12 +409,32 @@ Plan LLMPlanner::create_plan(const std::string& goal) {
             {"rules_soft_threshold_exceeded", prompt_metrics.rules_soft_threshold_exceeded},
             {"schema_soft_threshold_exceeded", prompt_metrics.schema_soft_threshold_exceeded},
             {"core_exceeds_budget", prompt_metrics.core_exceeds_budget},
+            {"continuation_context_undeliverable",
+             prompt_metrics.continuation_context_undeliverable},
             {"strategy_injection", strategy_injected},
             {"strategy_similarity", strategy_similarity},
             {"trajectory_injection", trajectory_count > 0},
             {"trajectory_count", trajectory_count},
             {"plan_reuse_in_goal", plan_reuse_in_goal},
         });
+
+    // Slice C: never silently plan without mandatory continuation context, and
+    // never fall back to a context-free programmatic plan when it was required.
+    if (prompt_metrics.continuation_context_undeliverable) {
+        plan.status = PlanStatus::FAILED;
+        plan.steps.clear();
+        Thoth::ExperienceCapture::attachObservedPlannerContext(plan, selection, prompt_metrics);
+        StructuredLogger::instance().log(
+            LogLevel::Warn,
+            "planner",
+            "CONTINUATION_CONTEXT_UNDELIVERABLE",
+            "Mandatory continuation core context exceeded planner budget; failing closed",
+            {{"goal", prompt_goal},
+             {"continuation_bytes", prompt_metrics.continuation_bytes},
+             {"core_exceeds_budget", true}});
+        save_plan(plan);
+        return plan;
+    }
 
     if (prompt_metrics.core_exceeds_budget) {
         bool fallback_used = false;

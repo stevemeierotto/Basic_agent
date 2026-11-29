@@ -32,11 +32,13 @@
 #include "../include/runtime_latency_config.h"
 #include "../include/config.h"
 #include "../include/reflection_utils.h"
+#include "../include/assessment_continuation.h"
 #include "../include/llm_timeout_policy.h"
 #include "../include/graph_refiner.h"
 #include "../include/grag_diagnostics.h"
 #include "../include/index_manager.h"
 #include "../include/rag.h"
+#include "../include/tools.h"
 #include <chrono>
 #include <thread>
 #include <iostream>
@@ -881,8 +883,10 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         }
 
         // COMPLETED/FAILED recovery: retry unsaved Stage 2 once; skip if durable.
-        // Publish EpisodeCompleted at most once; delete only when marker is durable.
+        // Slice C may latch assessment continuation instead of publishing.
         (void)ensure_stage2_evaluation_durable();
+        nlohmann::json assessment_replan_meta;
+        bool started_assessment = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             reconcile_trajectory_from_durable_unlocked();
@@ -890,22 +894,31 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
             const float score = current_plan_.recorded_trajectory_score_present
                 ? current_plan_.recorded_trajectory_score
                 : final_trajectory_score_;
-            const bool marker_durable =
-                publish_terminal_episode_once_unlocked(goalSucceeded, score);
-            // Retain checkpoint when marker persist fails so recovery can see it.
-            // Terminal status + no startLoop: must not re-execute steps. A later
-            // execute_goal stores a new plan_id and is not blocked by the retain.
-            if (marker_durable) {
+            if (goalSucceeded
+                && try_begin_assessment_continuation_unlocked(score, &assessment_replan_meta)) {
+                started_assessment = true;
+            } else {
                 if (!current_plan_.history_aging_done) {
-                    if (commit_history_aging_unlocked() && memory_) {
+                    (void)commit_history_aging_unlocked();
+                }
+                const bool marker_durable =
+                    publish_terminal_episode_once_unlocked(goalSucceeded, score);
+                if (marker_durable) {
+                    if (!current_plan_.history_aging_done) {
+                        if (commit_history_aging_unlocked() && memory_) {
+                            memory_->deleteActivePlan(current_plan_.plan_id);
+                        }
+                    } else if (memory_) {
                         memory_->deleteActivePlan(current_plan_.plan_id);
                     }
-                } else if (memory_) {
-                    memory_->deleteActivePlan(current_plan_.plan_id);
                 }
             }
         }
         run_post_disposition_experience_enrichment();
+        if (started_assessment) {
+            emit_event(EventType::REFLECTION_REPLAN, "", assessment_replan_meta);
+            continue_pending_reflection(&admission);
+        }
     }
 }
 
@@ -1460,6 +1473,22 @@ void ExecutiveController::decide_transition() {
                 return;
             }
             reconcile_trajectory_from_durable_unlocked();
+            nlohmann::json assessment_replan_meta;
+            if (goalSucceeded
+                && try_begin_assessment_continuation_unlocked(score, &assessment_replan_meta)) {
+                // No PLAN_COMPLETED / EpisodeCompleted while successor is pending.
+                lock.unlock();
+                run_post_disposition_experience_enrichment();
+                if (!history_meta.is_null()) {
+                    emit_event(EventType::PLAN_HISTORY_STORED, "", history_meta);
+                }
+                emit_event(EventType::REFLECTION_REPLAN, "", assessment_replan_meta);
+                continue_pending_reflection(nullptr);
+                return;
+            }
+            if (!current_plan_.history_aging_done) {
+                (void)commit_history_aging_unlocked();
+            }
             transition_to_unlocked(goalSucceeded ? ControllerState::COMPLETED : ControllerState::FAILED);
             emit_goal_cognitive_metrics_unlocked(goalSucceeded ? "completed" : "failed", score);
             const bool marker_durable =
@@ -2225,9 +2254,14 @@ bool ExecutiveController::reinforce_plan_graph() {
         durable.status = PlanStatus::ACTIVE;
         durable.reflection_pending = true;
         durable.reflection_count = reflection_count_ + 1;
+        if (durable.continuation_reason.empty()) {
+            durable.continuation_reason =
+                Thoth::AssessmentContinuation::kReasonMechanical;
+        }
     } else {
         durable.reflection_pending = false;
         durable.reflection_count = reflection_count_;
+        durable.continuation_reason.clear();
     }
 
     const int edge_count = static_cast<int>(reinforced.size());
@@ -2295,22 +2329,188 @@ bool ExecutiveController::commit_history_aging_unlocked() {
     return true;
 }
 
+bool ExecutiveController::assessment_continuation_enabled_unlocked() const {
+    return config_ && config_->enable_assessment_guided_continuation;
+}
+
+bool ExecutiveController::defer_history_aging_for_assessment_unlocked() const {
+    if (!assessment_continuation_enabled_unlocked()) return false;
+    if (reflection_handoff_) return false;
+    if (current_plan_.status != PlanStatus::COMPLETED) return false;
+    if (max_reflections_ <= 0 || reflection_count_ >= max_reflections_) return false;
+    if (!fixed_evidence_roots_.empty()) return false;
+    return true;
+}
+
+Thoth::AssessmentContinuation::CapabilityContext
+ExecutiveController::assessment_capability_context_unlocked() const {
+    Thoth::AssessmentContinuation::CapabilityContext caps;
+    if (config_) {
+        caps.enable_tools = config_->enable_tools;
+        caps.allow_shell_exec = config_->allow_shell_exec;
+        caps.allow_network = config_->allow_network;
+        caps.allow_web = config_->allow_web;
+        caps.allow_file_io = config_->allow_file_io;
+    }
+    caps.fixed_plan_restricted = !fixed_evidence_roots_.empty();
+    if (tool_registry_) {
+        for (const ITool* tool : tool_registry_->getAvailableTools()) {
+            if (tool) caps.registered_tool_names.push_back(tool->name());
+        }
+    }
+    return caps;
+}
+
+Thoth::AssessmentContinuation::Classification
+ExecutiveController::classify_assessment_continuation_unlocked() const {
+    Thoth::AssessmentContinuation::Classification blocked;
+    blocked.skip_reason = "evaluation_missing";
+    if (!current_trajectory_.capture_present
+        || !current_trajectory_.capture.contains("evaluation")) {
+        return blocked;
+    }
+    std::vector<std::string> prior_actions;
+    // Walk predecessor chain via experience_capture when present.
+    if (current_trajectory_.capture.contains("goal_progress")
+        && current_trajectory_.capture["goal_progress"].is_object()) {
+        // not used — progress lives under evaluation
+    }
+    const auto& ev = current_trajectory_.capture["evaluation"];
+    if (ev.contains("goal_progress") && ev["goal_progress"].is_object()) {
+        const std::string prior = ev["goal_progress"].value("next_action_or_blocker", "");
+        if (!prior.empty()) prior_actions.push_back(prior);
+    }
+    // Load predecessor traj next-actions when linked.
+    if (memory_ && current_plan_.experience_capture_present
+        && current_plan_.experience_capture.contains("predecessor_trajectory_id")) {
+        const std::string pred =
+            current_plan_.experience_capture.value("predecessor_trajectory_id", "");
+        if (!pred.empty()) {
+            if (const auto row = memory_->loadTrajectory(pred)) {
+                try {
+                    const auto tj = nlohmann::json::parse(row->trajectory_json);
+                    if (tj.contains("capture") && tj["capture"].contains("evaluation")
+                        && tj["capture"]["evaluation"].contains("goal_progress")) {
+                        const std::string pa =
+                            tj["capture"]["evaluation"]["goal_progress"]
+                                .value("next_action_or_blocker", "");
+                        if (!pa.empty()) prior_actions.push_back(pa);
+                    }
+                } catch (...) {
+                }
+            }
+        }
+    }
+    return Thoth::AssessmentContinuation::classify(
+        ev,
+        assessment_capability_context_unlocked(),
+        reflection_count_,
+        max_reflections_,
+        prior_actions);
+}
+
+std::string ExecutiveController::build_continuation_brief_unlocked(
+    const Thoth::AssessmentContinuation::Classification& classification) const {
+    const std::string traj_id = current_trajectory_.trajectory_id.empty()
+        ? ("traj-" + current_plan_.plan_id)
+        : current_trajectory_.trajectory_id;
+    return Thoth::AssessmentContinuation::formatContinuationBrief(
+        classification,
+        current_plan_.plan_id,
+        traj_id,
+        current_plan_.continuation_reason.empty()
+            ? Thoth::AssessmentContinuation::kReasonAssessment
+            : current_plan_.continuation_reason,
+        reflection_count_,
+        max_reflections_);
+}
+
+bool ExecutiveController::try_begin_assessment_continuation_unlocked(
+    float score, nlohmann::json* replan_meta) {
+    if (!assessment_continuation_enabled_unlocked()) return false;
+    if (current_plan_.reflection_pending) return false;
+    if (state_ == ControllerState::ABORTED
+        || current_plan_.status == PlanStatus::ABORTED) {
+        return false;
+    }
+    if (!fixed_evidence_roots_.empty()) return false;
+    if (max_reflections_ <= 0 || reflection_count_ >= max_reflections_) return false;
+
+    const auto classification = classify_assessment_continuation_unlocked();
+    if (classification.clas != Thoth::AssessmentContinuation::ObjectiveClass::Actionable) {
+        reflection_skip_reason_ = classification.skip_reason;
+        return false;
+    }
+
+    current_plan_.status = PlanStatus::ACTIVE;
+    current_plan_.reflection_pending = true;
+    current_plan_.continuation_reason =
+        Thoth::AssessmentContinuation::kReasonAssessment;
+    current_plan_.reflection_count = reflection_count_ + 1;
+    reflection_count_ = current_plan_.reflection_count;
+    current_plan_.recorded_trajectory_score = score;
+    current_plan_.recorded_trajectory_score_present = true;
+    current_plan_.updated_at_ms = nowMs();
+    capture_working_trajectory_unlocked(current_plan_);
+    if (!persist_current_plan_unlocked()) {
+        // Fail closed: do not leave a half-latched continuation.
+        current_plan_.reflection_pending = false;
+        current_plan_.continuation_reason.clear();
+        current_plan_.status = PlanStatus::COMPLETED;
+        reflection_count_ = std::max(0, reflection_count_ - 1);
+        current_plan_.reflection_count = reflection_count_;
+        reflection_skip_reason_ = "continuation_latch_persist_failed";
+        return false;
+    }
+    if (replan_meta) {
+        *replan_meta = log_reflection_replan(score, reflection_count_);
+        (*replan_meta)["continuation_reason"] =
+            Thoth::AssessmentContinuation::kReasonAssessment;
+        (*replan_meta)["next_action_or_blocker"] = classification.next_action;
+        (*replan_meta)["goal_satisfaction_polarity"] = classification.gs_polarity;
+    }
+    return true;
+}
+
+void ExecutiveController::fail_continuation_cleanly_unlocked(const std::string& reason,
+                                                              float score) {
+    current_plan_.reflection_pending = false;
+    current_plan_.continuation_reason.clear();
+    current_plan_.status = PlanStatus::FAILED;
+    current_plan_.updated_at_ms = nowMs();
+    reflection_skip_reason_ = reason;
+    if (!current_plan_.history_aging_done) {
+        (void)commit_history_aging_unlocked();
+    }
+    transition_to_unlocked(ControllerState::FAILED);
+    emit_goal_cognitive_metrics_unlocked("failed", score);
+    const bool marker_durable = publish_terminal_episode_once_unlocked(false, score);
+    if (marker_durable && memory_) {
+        memory_->deleteActivePlan(current_plan_.plan_id);
+    }
+    running_ = false;
+}
+
 void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admission) {
-    std::string reflection_goal;
+    std::string planner_goal;
+    std::string continuation_brief;
     std::string plannerSessionId;
     std::string reflectionTask;
+    std::string continuation_reason;
+    float score = 0.0f;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current_plan_.reflection_pending || !current_plan_.graph_reinforced) {
             return;
         }
+        // Aging for continuation predecessors must not emit root-completed metrics
+        // (commit_history_aging skips terminal metrics while reflection_pending).
         if (!current_plan_.history_aging_done && !commit_history_aging_unlocked()) {
             return;
         }
         if (strategy_engine_) {
             strategy_engine_->processTrajectories();
         }
-        float score = 0.0f;
         if (current_plan_.recorded_trajectory_score_present) {
             score = current_plan_.recorded_trajectory_score;
         } else {
@@ -2323,13 +2523,53 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
             }
             score = calculate_trajectory_score(all_successful);
         }
-        reflection_goal = Thoth::cleanGoalForStorage(current_plan_.goal) +
-            " (Reflection: previous attempt had low success score " + std::to_string(score) + ")";
+        continuation_reason = current_plan_.continuation_reason;
+        if (continuation_reason.empty()) {
+            continuation_reason = Thoth::AssessmentContinuation::kReasonMechanical;
+            current_plan_.continuation_reason = continuation_reason;
+        }
+        const std::string root_goal = Thoth::AssessmentContinuation::rootGoalFromPlanGoal(
+            Thoth::cleanGoalForStorage(current_plan_.goal));
+        if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment) {
+            // Slice C: preserve original goal; mandatory brief is separate core context.
+            planner_goal = root_goal;
+            continuation_brief = build_continuation_brief_unlocked(
+                classify_assessment_continuation_unlocked());
+            if (continuation_brief.empty()) {
+                fail_continuation_cleanly_unlocked("continuation_brief_empty", score);
+            }
+        } else {
+            // Mechanical reflection: keep historical goal-suffix contract used by
+            // recovery tests and existing planners. Optional Slice C brief may
+            // also attach when the feature flag is on.
+            planner_goal = root_goal +
+                " (Reflection: previous attempt had low success score " +
+                std::to_string(score) + ")";
+            if (assessment_continuation_enabled_unlocked()) {
+                continuation_brief = build_continuation_brief_unlocked(
+                    classify_assessment_continuation_unlocked());
+            }
+        }
         plannerSessionId = session_id_;
         reflectionTask = mtcp_task_id_;
     }
 
-    if (!planner_) return;
+    if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment
+        && continuation_brief.empty()) {
+        emit_event(EventType::PLAN_FAILED);
+        return;
+    }
+
+    bool failed_clean = false;
+    bool handoff_persist_failed = false;
+    if (!planner_) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            fail_continuation_cleanly_unlocked("planner_missing", score);
+        }
+        emit_event(EventType::PLAN_FAILED);
+        return;
+    }
     const auto planStart = nowMs();
     Plan new_plan;
     {
@@ -2340,7 +2580,7 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
         scopeContext.call_type = "plan";
         scopeContext.reflection = true;
         Thoth::GenerationCallScope scope(scopeContext);
-        new_plan = planner_->create_plan(reflection_goal);
+        new_plan = planner_->create_plan(planner_goal, continuation_brief);
     }
 
     {
@@ -2348,52 +2588,85 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
         planning_time_ms_ += nowMs() - planStart;
         sync_planning_tokens_unlocked();
         if (!current_plan_.reflection_pending) {
+            // Latch cleared elsewhere — do not create a duplicate successor.
             return;
         }
-        const Plan previous = current_plan_;
-        const Trajectory previousTrajectory = current_trajectory_;
-        const int previousRevisions = revisions_count_;
-        const std::string retiredPlanId = previous.plan_id;
-        const std::string predecessorTrajectoryId =
-            previousTrajectory.trajectory_id.empty()
-                ? ("traj-" + previous.plan_id)
-                : previousTrajectory.trajectory_id;
-        current_plan_ = new_plan;
-        current_plan_.created_at_ms = nowMs();
-        current_plan_.updated_at_ms = current_plan_.created_at_ms;
-        active_sets_.clear();
-        bind_active_sets_to_plan_unlocked(current_plan_.plan_id);
-        current_trajectory_ = Trajectory();
-        current_trajectory_.trajectory_id = "traj-" + current_plan_.plan_id;
-        current_trajectory_.goal = reflection_goal;
-        current_trajectory_.created_at = current_plan_.created_at_ms;
-        current_trajectory_.embedding = goal_embedding_;
-        // Forward-only Stage 1 linkage: stamp predecessor_* on the successor only.
-        Thoth::ExperienceCapture::attachSuccessorPredecessorLinks(
-            current_plan_,
-            current_trajectory_,
-            previous.plan_id,
-            predecessorTrajectoryId);
-        revisions_count_ = 0;
-        if (!persist_current_plan_unlocked()) {
-            current_plan_ = previous;
-            current_trajectory_ = previousTrajectory;
-            revisions_count_ = previousRevisions;
-            active_sets_.clear();
-            active_sets_plan_id_ = previous.plan_id;
-            retrieval_sets_memory_authoritative_ = false;
-            return;
+        if (new_plan.status == PlanStatus::FAILED || new_plan.steps.empty()) {
+            fail_continuation_cleanly_unlocked("successor_planning_failed", score);
+            failed_clean = true;
+        } else {
+            // Keep predecessor latch intact until successor + retirement commit
+            // atomically. Failure must not abandon an authorized continuation,
+            // leave a durable duplicate successor, or burn reflection budget again.
+            Plan successor = new_plan;
+            successor.goal = planner_goal;
+            successor.continuation_reason.clear();
+            successor.reflection_pending = false;
+            successor.reflection_count = reflection_count_;
+            successor.created_at_ms = nowMs();
+            successor.updated_at_ms = successor.created_at_ms;
+
+            const Plan previous = current_plan_;
+            const std::string predecessorTrajectoryId =
+                current_trajectory_.trajectory_id.empty()
+                    ? ("traj-" + previous.plan_id)
+                    : current_trajectory_.trajectory_id;
+
+            Trajectory successor_traj;
+            successor_traj.trajectory_id = "traj-" + successor.plan_id;
+            successor_traj.goal = planner_goal;
+            successor_traj.created_at = successor.created_at_ms;
+            successor_traj.embedding = goal_embedding_;
+            Thoth::ExperienceCapture::attachSuccessorPredecessorLinks(
+                successor,
+                successor_traj,
+                previous.plan_id,
+                predecessorTrajectoryId);
+
+            Plan stored = successor;
+            stored.working_trajectory_present = true;
+            stored.working_trajectory = successor_traj.to_json();
+            stored.working_revisions_count = 0;
+
+            MemoryRepository::CognatePlanRecord cognateRec;
+            cognatePlanRecordFromPlan(successor, cognateRec);
+            cognateRec.status = static_cast<int>(ControllerState::IDLE);
+
+            const bool handoff_ok =
+                memory_
+                && memory_->commitContinuationHandoff(
+                       activePlanRecordFrom(stored, session_id_, "IDLE"),
+                       previous.plan_id,
+                       &cognateRec);
+            if (!handoff_ok) {
+                // Authorized latch remains; stop this loop so resume can retry
+                // without spinning create_plan or incrementing reflection_count.
+                handoff_persist_failed = true;
+                stop_requested_ = true;
+                running_ = false;
+            } else {
+                current_plan_ = successor;
+                active_sets_.clear();
+                bind_active_sets_to_plan_unlocked(current_plan_.plan_id);
+                current_trajectory_ = std::move(successor_traj);
+                revisions_count_ = 0;
+                transition_to_unlocked(ControllerState::IDLE);
+                if (admission) {
+                    start_admitted_loop_unlocked(*admission, true, true);
+                } else if (!stop_requested_ && !loop_thread_) {
+                    running_ = true;
+                    loop_thread_ = std::make_unique<std::thread>([this]() { run_loop(); });
+                }
+            }
         }
-        if (memory_ && !retiredPlanId.empty() && retiredPlanId != current_plan_.plan_id) {
-            memory_->deleteActivePlan(retiredPlanId);
-        }
-        transition_to_unlocked(ControllerState::IDLE);
-        if (admission) {
-            start_admitted_loop_unlocked(*admission, true, true);
-        } else if (!stop_requested_ && !loop_thread_) {
-            running_ = true;
-            loop_thread_ = std::make_unique<std::thread>([this]() { run_loop(); });
-        }
+    }
+    if (failed_clean) {
+        emit_event(EventType::PLAN_FAILED);
+        return;
+    }
+    if (handoff_persist_failed) {
+        // Leave pending continuation recoverable; do not emit terminal failure.
+        return;
     }
     emit_event(EventType::PLAN_CREATED);
 }
@@ -3457,8 +3730,12 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
         parkForGraphCampaignHalt("after_graph_commit");
     }
 
-    if (!current_plan_.history_aging_done && !commit_history_aging_unlocked()) {
-        return nlohmann::json();
+    // Slice C: defer aging/terminal metrics until Stage 2 classify decides whether
+    // assessment-guided continuation will latch (avoids premature root completion).
+    if (!defer_history_aging_for_assessment_unlocked()) {
+        if (!current_plan_.history_aging_done && !commit_history_aging_unlocked()) {
+            return nlohmann::json();
+        }
     }
 
     if (graphCampaignHaltEnabled("THOTH_HALT_AFTER_AGING_COMMIT")) {

@@ -382,6 +382,50 @@ bool Memory::commitReinforcedPlan(const std::vector<Edge>& edges,
     return true;
 }
 
+bool Memory::commitContinuationHandoff(
+    const Thoth::MemoryRepository::ActivePlanRecord& successor,
+    const std::string& predecessor_plan_id,
+    const CognatePlanRecord* successor_cognate) {
+    std::unique_lock lock(mtx);
+    if (!repo || successor.plan_id.empty()) return false;
+
+    if (fail_next_continuation_handoff_before_store_) {
+        fail_next_continuation_handoff_before_store_ = false;
+        return false;
+    }
+    // Honor the same store-fail budget used by Memory::storeActivePlan.
+    if (fail_next_active_plan_store_count_ > 0) {
+        --fail_next_active_plan_store_count_;
+        return false;
+    }
+
+    if (!repo->beginTransaction()) return false;
+    if (!repo->storeActivePlan(successor)) {
+        repo->rollback();
+        return false;
+    }
+    if (fail_next_continuation_handoff_after_store_) {
+        // Simulate interruption after successor write, before retire/commit.
+        fail_next_continuation_handoff_after_store_ = false;
+        repo->rollback();
+        return false;
+    }
+    if (!predecessor_plan_id.empty() && predecessor_plan_id != successor.plan_id) {
+        if (!repo->deleteActivePlan(predecessor_plan_id)) {
+            repo->rollback();
+            return false;
+        }
+    }
+    if (successor_cognate) {
+        if (!repo->saveCognatePlan(*successor_cognate)) {
+            repo->rollback();
+            return false;
+        }
+    }
+    if (!repo->commit()) return false;
+    return true;
+}
+
 bool Memory::commitHistoryStoreAging(const Thoth::MemoryRepository::ActivePlanRecord& plan,
                                      const std::string* metrics_payload) {
     std::unique_lock lock(mtx);
@@ -801,6 +845,16 @@ void Memory::failNextTrajectorySaveForTests() {
 void Memory::failNextActivePlanStoresForTests(int count) {
     std::unique_lock lock(mtx);
     fail_next_active_plan_store_count_ = std::max(0, count);
+}
+
+void Memory::failNextContinuationHandoffBeforeStoreForTests() {
+    std::unique_lock lock(mtx);
+    fail_next_continuation_handoff_before_store_ = true;
+}
+
+void Memory::failNextContinuationHandoffAfterSuccessorStoreForTests() {
+    std::unique_lock lock(mtx);
+    fail_next_continuation_handoff_after_store_ = true;
 }
 
 bool Memory::saveTrajectoryEvaluationJson(const std::string& trajectory_id,
