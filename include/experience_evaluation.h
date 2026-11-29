@@ -3,12 +3,23 @@
  *
  * Thoth — EGAR Stage 2 experience evaluation helpers
  *
- * Additive capture.evaluation on Trajectory envelopes. Mechanical
- * success_score is never written or treated as outcome quality / learning value.
+ * Additive capture.evaluation on Trajectory envelopes.
  *
- * Deferred (not implemented here): an active answer-time / goal-confidence
- * estimator (CM1 remains estimator_status=none_active). No CM2. Surprise
- * learning from prior confidence awaits a durable prior signal.
+ * Four distinct judgments (do not conflate):
+ *   - mechanical completion (Stage 1 stamp / success_score) — not written here
+ *   - outcome_quality — quality of the episode result artifact
+ *   - learning_value — reuse value for future episodes
+ *   - goal_satisfaction — whether the original goal is satisfied
+ * Positive outcome_quality does not imply goal_satisfaction.
+ * Negative outcome_quality / goal_satisfaction do not imply executive action here
+ * (Slice A: evaluation only; no lifecycle / reflection / strategy changes).
+ *
+ * Provisional goal_progress (same infer call): unresolved_reason,
+ * further_reasoning_productive, next_action_or_blocker — model assessments only.
+ *
+ * Deferred: active answer-time / goal-confidence estimator (CM1 remains
+ * estimator_status=none_active). No CM2. Surprise learning from prior
+ * confidence awaits a durable prior signal.
  *
  * Licensed under the MIT License (see LICENSE in project root)
  */
@@ -31,7 +42,7 @@
 namespace Thoth {
 namespace ExperienceEvaluation {
 
-inline constexpr int kSchemaVersion = 1;
+inline constexpr int kSchemaVersion = 2;
 
 /**
  * Application character budget for autonomous evaluation prompts.
@@ -66,8 +77,24 @@ inline nlohmann::json makeUnevaluatedAxis() {
     };
 }
 
+/** Provisional narrative fields for unresolved goals (not an axis polarity). */
+inline nlohmann::json makeUnevaluatedGoalProgress() {
+    return {
+        {"status", "unevaluated"},
+        {"unresolved_reason", ""},
+        {"further_reasoning_productive", "unknown"},
+        {"next_action_or_blocker", ""},
+        {"provenance", {{"kind", "none"}, {"refs", nlohmann::json::array()}}},
+        {"updated_at_ms", 0},
+    };
+}
+
 inline nlohmann::json snapshotAxis(const nlohmann::json& axis) {
     return axis.is_object() ? axis : makeUnevaluatedAxis();
+}
+
+inline nlohmann::json snapshotGoalProgress(const nlohmann::json& progress) {
+    return progress.is_object() ? progress : makeUnevaluatedGoalProgress();
 }
 
 inline bool historyHasEvidenceKey(const nlohmann::json& evaluation, const std::string& key) {
@@ -86,16 +113,25 @@ inline nlohmann::json ensureEvaluationObject(nlohmann::json capture) {
             {"schema_version", kSchemaVersion},
             {"outcome_quality", makeUnevaluatedAxis()},
             {"learning_value", makeUnevaluatedAxis()},
+            {"goal_satisfaction", makeUnevaluatedAxis()},
+            {"goal_progress", makeUnevaluatedGoalProgress()},
             {"history", nlohmann::json::array()},
         };
     } else {
         auto& ev = capture["evaluation"];
+        // Keep legacy schema_version if present; bump only when missing.
         if (!ev.contains("schema_version")) ev["schema_version"] = kSchemaVersion;
         if (!ev.contains("outcome_quality") || !ev["outcome_quality"].is_object()) {
             ev["outcome_quality"] = makeUnevaluatedAxis();
         }
         if (!ev.contains("learning_value") || !ev["learning_value"].is_object()) {
             ev["learning_value"] = makeUnevaluatedAxis();
+        }
+        if (!ev.contains("goal_satisfaction") || !ev["goal_satisfaction"].is_object()) {
+            ev["goal_satisfaction"] = makeUnevaluatedAxis();
+        }
+        if (!ev.contains("goal_progress") || !ev["goal_progress"].is_object()) {
+            ev["goal_progress"] = makeUnevaluatedGoalProgress();
         }
         if (!ev.contains("history") || !ev["history"].is_array()) {
             ev["history"] = nlohmann::json::array();
@@ -104,7 +140,7 @@ inline nlohmann::json ensureEvaluationObject(nlohmann::json capture) {
     return capture;
 }
 
-/** Initial envelope: both axes unevaluated. Does not use mechanical success. */
+/** Initial envelope: axes unevaluated. Does not use mechanical success. */
 inline void stampInitialUnevaluated(Trajectory& trajectory, std::int64_t at_ms = 0) {
     if (at_ms <= 0) at_ms = nowMs();
     nlohmann::json capture =
@@ -123,6 +159,8 @@ inline void stampInitialUnevaluated(Trajectory& trajectory, std::int64_t at_ms =
             {"actor", "executive"},
             {"outcome_quality", snapshotAxis(ev["outcome_quality"])},
             {"learning_value", snapshotAxis(ev["learning_value"])},
+            {"goal_satisfaction", snapshotAxis(ev["goal_satisfaction"])},
+            {"goal_progress", snapshotGoalProgress(ev["goal_progress"])},
             {"evidence_refs", nlohmann::json::array()},
         });
     }
@@ -140,6 +178,14 @@ inline bool normalizePolarity(const std::string& raw, std::string& out) {
 
 inline bool normalizeConfidence(const std::string& raw, std::string& out) {
     if (raw == "none" || raw == "low" || raw == "medium" || raw == "high") {
+        out = raw;
+        return true;
+    }
+    return false;
+}
+
+inline bool normalizeFurtherReasoningProductive(const std::string& raw, std::string& out) {
+    if (raw == "yes" || raw == "no" || raw == "unclear" || raw == "unknown") {
         out = raw;
         return true;
     }
@@ -203,7 +249,9 @@ inline bool mergeEvaluationUpdate(nlohmann::json& capture,
                                   const AxisUpdate& outcome,
                                   const AxisUpdate& learning,
                                   const nlohmann::json& evidence_refs,
-                                  std::int64_t at_ms = 0) {
+                                  std::int64_t at_ms = 0,
+                                  const AxisUpdate& goal_satisfaction = {},
+                                  const nlohmann::json& goal_progress = nlohmann::json()) {
     if (evidence_key.empty()) return false;
     if (at_ms <= 0) at_ms = nowMs();
     capture = ensureEvaluationObject(std::move(capture));
@@ -214,6 +262,8 @@ inline bool mergeEvaluationUpdate(nlohmann::json& capture,
 
     nlohmann::json history_outcome = snapshotAxis(ev["outcome_quality"]);
     nlohmann::json history_learning = snapshotAxis(ev["learning_value"]);
+    nlohmann::json history_goal = snapshotAxis(ev["goal_satisfaction"]);
+    nlohmann::json history_progress = snapshotGoalProgress(ev["goal_progress"]);
 
     if (outcome.apply) {
         history_outcome = outcome.axis;
@@ -251,6 +301,15 @@ inline bool mergeEvaluationUpdate(nlohmann::json& capture,
         history_learning = learning.axis;
         ev["learning_value"] = learning.axis;
     }
+    if (goal_satisfaction.apply) {
+        // Model / provisional only in Slice A — never treat as verified executive truth.
+        history_goal = goal_satisfaction.axis;
+        ev["goal_satisfaction"] = goal_satisfaction.axis;
+    }
+    if (goal_progress.is_object() && goal_progress.value("status", "") == "provisional") {
+        history_progress = goal_progress;
+        ev["goal_progress"] = goal_progress;
+    }
 
     ev["history"].push_back({
         {"at_ms", at_ms},
@@ -259,6 +318,8 @@ inline bool mergeEvaluationUpdate(nlohmann::json& capture,
         {"actor", actor},
         {"outcome_quality", history_outcome},
         {"learning_value", history_learning},
+        {"goal_satisfaction", history_goal},
+        {"goal_progress", history_progress},
         {"evidence_refs", evidence_refs.is_array() ? evidence_refs : nlohmann::json::array()},
     });
     return true;
@@ -286,6 +347,44 @@ inline AxisUpdate axisFromModelAssessment(const nlohmann::json& piece, std::int6
         {"updated_at_ms", at_ms},
     };
     return out;
+}
+
+/**
+ * Parse provisional goal_progress from the same autonomous-infer JSON object.
+ * Returns empty object when no usable fields are present (caller must not merge).
+ */
+inline nlohmann::json goalProgressFromModelAssessment(const nlohmann::json& parsed,
+                                                      std::int64_t at_ms) {
+    if (!parsed.is_object()) return nlohmann::json();
+    const std::string unresolved =
+        parsed.contains("unresolved_reason") && parsed["unresolved_reason"].is_string()
+            ? parsed["unresolved_reason"].get<std::string>()
+            : "";
+    const std::string next_action =
+        parsed.contains("next_action_or_blocker") && parsed["next_action_or_blocker"].is_string()
+            ? parsed["next_action_or_blocker"].get<std::string>()
+            : "";
+    std::string productive = "unknown";
+    const bool has_productive_key = parsed.contains("further_reasoning_productive")
+        && parsed["further_reasoning_productive"].is_string();
+    if (has_productive_key) {
+        if (!normalizeFurtherReasoningProductive(
+                parsed["further_reasoning_productive"].get<std::string>(), productive)) {
+            return nlohmann::json();
+        }
+    }
+    if (unresolved.empty() && next_action.empty() && !has_productive_key) {
+        return nlohmann::json();
+    }
+    return {
+        {"status", "provisional"},
+        {"unresolved_reason", unresolved},
+        {"further_reasoning_productive", productive},
+        {"next_action_or_blocker", next_action},
+        {"provenance",
+         {{"kind", "model_assessment"}, {"refs", nlohmann::json::array()}}},
+        {"updated_at_ms", at_ms},
+    };
 }
 
 inline bool appendOptional(std::string& body,
@@ -332,24 +431,37 @@ inline EvalPromptBuildResult buildBudgetedEvaluationPrompt(
         core << "You are reevaluating LEARNING VALUE for a Thoth experience episode "
                 "given CM1 external evidence and prior assessments.\n"
                 "CM1 feedback/labels are EVIDENCE, not the learning_value answer.\n"
-                "Consider previous outcome_quality / learning_value assessments and "
-                "all listed CM1 evidence, not only the newest event.\n"
+                "Consider previous outcome_quality / learning_value / goal_satisfaction "
+                "assessments and all listed CM1 evidence, not only the newest event.\n"
                 "Mechanical success is NOT learning value.\n"
                 "Respond with JSON ONLY:\n"
                 "{\"learning_value\":{\"polarity\":\"positive|negative|mixed|unknown\","
                 "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"}}\n"
                 "Do not claim verification. Do not emit a verified field. "
-                "Do not change outcome_quality.\n\n";
+                "Do not change outcome_quality, goal_satisfaction, or goal_progress fields.\n\n";
     } else {
         core << "You are evaluating a completed Thoth experience episode.\n"
-                "Assess OUTCOME QUALITY (was the result good for the goal?) and "
-                "LEARNING VALUE (does this episode teach something reusable?).\n"
-                "Mechanical execution success is NOT the same as outcome quality.\n"
+                "Assess these judgments SEPARATELY (do not conflate them):\n"
+                "- OUTCOME QUALITY: quality of the produced result as an episode artifact.\n"
+                "- LEARNING VALUE: whether this episode teaches something reusable.\n"
+                "- GOAL SATISFACTION: whether the ORIGINAL GOAL is satisfied.\n"
+                "Mechanical execution success is NOT outcome quality and NOT goal satisfaction.\n"
+                "Positive outcome quality does NOT imply goal satisfaction.\n"
+                "Also provide provisional progress fields (model assessment only):\n"
+                "- unresolved_reason: why the goal remains unresolved (empty if satisfied).\n"
+                "- further_reasoning_productive: yes|no|unclear|unknown.\n"
+                "- next_action_or_blocker: identifiable next action or blocker (may be empty).\n"
+                "These progress fields are provisional; they do not authorize another attempt.\n"
                 "Respond with JSON ONLY:\n"
                 "{\"outcome_quality\":{\"polarity\":\"positive|negative|mixed|unknown\","
                 "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"},"
                 "\"learning_value\":{\"polarity\":\"positive|negative|mixed|unknown\","
-                "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"}}\n"
+                "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"},"
+                "\"goal_satisfaction\":{\"polarity\":\"positive|negative|mixed|unknown\","
+                "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"},"
+                "\"unresolved_reason\":\"string\","
+                "\"further_reasoning_productive\":\"yes|no|unclear|unknown\","
+                "\"next_action_or_blocker\":\"string\"}\n"
                 "Do not claim verification. Do not emit a verified field.\n\n";
     }
 
@@ -366,6 +478,10 @@ inline EvalPromptBuildResult buildBudgetedEvaluationPrompt(
             core << "outcome_quality=" << cap["evaluation"].value("outcome_quality", nlohmann::json{})
                  << "\n";
             core << "learning_value=" << cap["evaluation"].value("learning_value", nlohmann::json{})
+                 << "\n";
+            core << "goal_satisfaction="
+                 << cap["evaluation"].value("goal_satisfaction", nlohmann::json{}) << "\n";
+            core << "goal_progress=" << cap["evaluation"].value("goal_progress", nlohmann::json{})
                  << "\n\n";
         }
         if (cap.contains("reflection_observed")) {
@@ -494,7 +610,7 @@ inline bool cm1EvidenceNeedsLearningReeval(const nlohmann::json& evaluation,
     return true;
 }
 
-/** Parse initial autonomous infer (both axes). */
+/** Parse initial autonomous infer (outcome / learning / goal axes + progress). */
 inline bool applyAutonomousInferResult(nlohmann::json& capture,
                                        const std::string& trajectory_id,
                                        const std::string& model_text,
@@ -520,7 +636,12 @@ inline bool applyAutonomousInferResult(nlohmann::json& capture,
         parsed.contains("outcome_quality") ? parsed["outcome_quality"] : nlohmann::json{}, at_ms);
     const auto learning = axisFromModelAssessment(
         parsed.contains("learning_value") ? parsed["learning_value"] : nlohmann::json{}, at_ms);
-    if (!outcome.apply && !learning.apply) return false;
+    const auto goal = axisFromModelAssessment(
+        parsed.contains("goal_satisfaction") ? parsed["goal_satisfaction"] : nlohmann::json{},
+        at_ms);
+    const nlohmann::json progress = goalProgressFromModelAssessment(parsed, at_ms);
+    // Backward compatible: legacy responses with only outcome/learning still apply.
+    if (!outcome.apply && !learning.apply && !goal.apply) return false;
     const std::string evidence_key = "autonomous_infer:" + trajectory_id + ":0";
     nlohmann::json refs = nlohmann::json::array();
     if (truncated) refs.push_back({{"type", "flag"}, {"id", "eval_context_truncated"}});
@@ -532,7 +653,9 @@ inline bool applyAutonomousInferResult(nlohmann::json& capture,
                                  outcome,
                                  learning,
                                  refs,
-                                 at_ms);
+                                 at_ms,
+                                 goal,
+                                 progress);
 }
 
 inline void recordAutonomousInferFailed(nlohmann::json& capture,
