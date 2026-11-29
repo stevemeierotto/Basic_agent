@@ -16,6 +16,8 @@
  *
  * Provisional goal_progress (same infer call): unresolved_reason,
  * further_reasoning_productive, next_action_or_blocker — model assessments only.
+ * Progress fields are read only from the top-level infer JSON object; misplaced
+ * nested copies must not become affirmative continuation signals.
  *
  * Deferred: active answer-time / goal-confidence estimator (CM1 remains
  * estimator_status=none_active). No CM2. Surprise learning from prior
@@ -352,10 +354,21 @@ inline AxisUpdate axisFromModelAssessment(const nlohmann::json& piece, std::int6
 /**
  * Parse provisional goal_progress from the same autonomous-infer JSON object.
  * Returns empty object when no usable fields are present (caller must not merge).
+ *
+ * Top-level only: unresolved_reason, further_reasoning_productive, and
+ * next_action_or_blocker are read exclusively from the root object. Nested
+ * copies (e.g. under goal_satisfaction) are ignored so misplaced or malformed
+ * progress fields cannot become affirmative continuation signals.
  */
 inline nlohmann::json goalProgressFromModelAssessment(const nlohmann::json& parsed,
                                                       std::int64_t at_ms) {
     if (!parsed.is_object()) return nlohmann::json();
+    // Reject non-string top-level productive values (objects/arrays/bools/numbers).
+    if (parsed.contains("further_reasoning_productive")
+        && !parsed["further_reasoning_productive"].is_string()
+        && !parsed["further_reasoning_productive"].is_null()) {
+        return nlohmann::json();
+    }
     const std::string unresolved =
         parsed.contains("unresolved_reason") && parsed["unresolved_reason"].is_string()
             ? parsed["unresolved_reason"].get<std::string>()
@@ -462,7 +475,15 @@ inline EvalPromptBuildResult buildBudgetedEvaluationPrompt(
                 "\"unresolved_reason\":\"string\","
                 "\"further_reasoning_productive\":\"yes|no|unclear|unknown\","
                 "\"next_action_or_blocker\":\"string\"}\n"
-                "Do not claim verification. Do not emit a verified field.\n\n";
+                "Do not claim verification. Do not emit a verified field.\n"
+                "Positive goal_satisfaction requires compliance with the original goal's "
+                "requirements and constraints.\n"
+                "Judge goal_satisfaction against the actual requested objective; lack of "
+                "independent verification alone does not imply an unsatisfied goal.\n"
+                "further_reasoning_productive is yes only when additional cognitive work "
+                "within available capabilities could meaningfully advance an unresolved "
+                "objective (executing already-proposed external checks is not further "
+                "reasoning).\n\n";
     }
 
     core << "[Goal]\n" << trajectory_json.value("goal", "") << "\n\n";
