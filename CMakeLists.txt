@@ -70,6 +70,7 @@ set(BASIC_AGENT_SOURCES
     src/index_manager.cpp
     src/agent_context_retrieval.cpp
     src/llm_interface.cpp
+    src/experimental_prompt_capture.cpp
     src/generation_budget.cpp
     src/generation_call.cpp
     src/generation_call_log.cpp

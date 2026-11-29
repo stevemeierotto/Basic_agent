@@ -2,6 +2,7 @@
 #include "../include/chat_prompt_config.h"
 #include "../include/cm1_foreground.h"
 #include "../include/decision_trace.h"
+#include "../include/experimental_prompt_capture.h"
 #include "../include/generation_budget.h"
 #include "../include/generation_progress_observer.h"
 #include "../include/inference_client.h"
@@ -685,6 +686,11 @@ Thoth::GenerationOutcome LLMInterface::generateCall(
             use_chat = false;
         }
     }
+
+    // Capture at the shared generateCall boundary: `prompt` is the text that
+    // becomes completions request.prompt or the chat user message content.
+    Thoth::ExperimentalPromptCapture::maybeCaptureSubmittedPrompt(
+        prompt, outcome, use_chat ? "chat" : "completions");
 
     Thoth::InferenceGenerateResult detailed;
     if (use_chat) {
