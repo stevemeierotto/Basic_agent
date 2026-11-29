@@ -174,6 +174,7 @@ protected:
     friend class StandardExecutionMode;
     friend class ScientificExecutionMode;
     friend struct ExecutiveControllerP0TestAccess;
+    friend struct ExecutiveControllerSliceBTestAccess;
     std::string state_to_name(ControllerState state) const;
     void transition_to_unlocked(ControllerState new_state);
 
@@ -197,6 +198,29 @@ protected:
      * Fail-closed: never clears mechanical score or completed execution.
      */
     void run_autonomous_experience_evaluation();
+
+    /** Slice B: Stage 2 initial infer only (no Stage 3.1 / CM1). Mutex must not be held. */
+    struct Stage2EvalBoundaryResult {
+        bool trajectory_found = false;
+        /** Durable success or failure evidence key already present. */
+        bool already_durable = false;
+        bool inference_attempted = false;
+        bool durable_save_ok = false;
+        /** True only when a Stage 2 attempt is durable in the trajectory table. */
+        bool assessment_available = false;
+    };
+    Stage2EvalBoundaryResult ensure_stage2_evaluation_durable();
+    /** Stage 3.1 skeleton + CM1 learning reeval. Mutex must not be held. */
+    void run_post_disposition_experience_enrichment();
+    /** Prefer durable traj-table row over stale checkpoint working_trajectory. */
+    void reconcile_trajectory_from_durable_unlocked();
+    /**
+     * Publish EpisodeCompleted at most once per plan attempt; persist marker.
+     * Returns true when the publication marker is durable on the active-plan
+     * checkpoint (or was already durable). False means publish may have
+     * occurred but marker persist failed — caller must not assume exactly-once.
+     */
+    bool publish_terminal_episode_once_unlocked(bool goal_succeeded, float trajectory_score);
     bool reinforce_plan_graph();
     bool commit_history_aging_unlocked();
     /**

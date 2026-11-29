@@ -133,6 +133,7 @@ nlohmann::json Plan::to_json() const {
         j["recorded_trajectory_score"] = recorded_trajectory_score;
     }
     j["history_aging_done"] = history_aging_done;
+    j["episode_completed_published"] = episode_completed_published;
     if (retrieval_sets_present) {
         nlohmann::json sets = nlohmann::json::array();
         for (const auto& set : retrieval_sets) {
@@ -210,6 +211,10 @@ Plan Plan::from_json(const nlohmann::json& j) {
     }
     if (j.contains("history_aging_done") && j["history_aging_done"].is_boolean()) {
         plan.history_aging_done = j["history_aging_done"].get<bool>();
+    }
+    if (j.contains("episode_completed_published")
+        && j["episode_completed_published"].is_boolean()) {
+        plan.episode_completed_published = j["episode_completed_published"].get<bool>();
     }
     if (j.contains("retrieval_sets") && j["retrieval_sets"].is_array()) {
         plan.retrieval_sets_present = true;

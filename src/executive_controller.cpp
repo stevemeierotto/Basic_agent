@@ -430,6 +430,40 @@ void ExecutiveController::publish_episode_completed_unlocked(bool goal_succeeded
     }
 }
 
+bool ExecutiveController::publish_terminal_episode_once_unlocked(bool goal_succeeded,
+                                                                 float trajectory_score) {
+    if (current_plan_.episode_completed_published) {
+        // Marker already set for this process (durable on a prior persist, or
+        // retained after a failed persist). Callers may delete when true.
+        return true;
+    }
+    publish_episode_completed_unlocked(goal_succeeded, trajectory_score);
+    current_plan_.episode_completed_published = true;
+    current_plan_.updated_at_ms = nowMs();
+    // At-least-once: publish may have occurred even when marker persist fails.
+    return persist_current_plan_unlocked();
+}
+
+void ExecutiveController::reconcile_trajectory_from_durable_unlocked() {
+    if (!memory_ || current_plan_.plan_id.empty()) {
+        return;
+    }
+    const std::string traj_id = current_trajectory_.trajectory_id.empty()
+        ? ("traj-" + current_plan_.plan_id)
+        : current_trajectory_.trajectory_id;
+    const auto loaded = memory_->loadTrajectory(traj_id);
+    if (!loaded) {
+        return;
+    }
+    try {
+        // Durable trajectory table is source of truth. Never let a stale
+        // checkpoint working_trajectory overwrite a saved Stage 2 assessment.
+        current_trajectory_ =
+            Thoth::Trajectory::from_json(nlohmann::json::parse(loaded->trajectory_json));
+    } catch (...) {
+    }
+}
+
 void ExecutiveController::set_max_reflections(int value) {
     std::lock_guard<std::mutex> lock(mutex_);
     max_reflections_ = std::max(0, value);
@@ -753,6 +787,8 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
             current_trajectory_ = Trajectory();
             revisions_count_ = 0;
         }
+        // Durable traj-table row wins over stale checkpoint working_trajectory.
+        reconcile_trajectory_from_durable_unlocked();
         restore_goal_metrics_unlocked();
         backfill_durable_episode_steps_unlocked(durable_episode_steps);
 
@@ -808,6 +844,14 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         });
     }
     if (continueReflection) {
+        // Refresh Stage 2 if missing; never overwrite durable assessment from checkpoint.
+        (void)ensure_stage2_evaluation_durable();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reconcile_trajectory_from_durable_unlocked();
+            capture_working_trajectory_unlocked(current_plan_);
+            (void)persist_current_plan_unlocked();
+        }
         continue_pending_reflection(&admission);
         return;
     }
@@ -816,14 +860,52 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         start_admitted_loop_unlocked(admission, true, false);
     }
     if (finishHistoryTail) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!current_plan_.history_aging_done) {
-            if (commit_history_aging_unlocked() && memory_) {
+        // ABORTED: mechanical history / durable Stage 2 stay as committed.
+        // Do not start new evaluation inference and do not publish EpisodeCompleted
+        // (never map ABORTED → FAILED). Cleanup only.
+        const bool aborted_disposition = [&]() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return current_plan_.status == PlanStatus::ABORTED
+                || state_ == ControllerState::ABORTED;
+        }();
+        if (aborted_disposition) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!current_plan_.history_aging_done) {
+                if (commit_history_aging_unlocked() && memory_) {
+                    memory_->deleteActivePlan(current_plan_.plan_id);
+                }
+            } else if (memory_) {
                 memory_->deleteActivePlan(current_plan_.plan_id);
             }
-        } else if (memory_) {
-            memory_->deleteActivePlan(current_plan_.plan_id);
+            return;
         }
+
+        // COMPLETED/FAILED recovery: retry unsaved Stage 2 once; skip if durable.
+        // Publish EpisodeCompleted at most once; delete only when marker is durable.
+        (void)ensure_stage2_evaluation_durable();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reconcile_trajectory_from_durable_unlocked();
+            const bool goalSucceeded = current_plan_.status == PlanStatus::COMPLETED;
+            const float score = current_plan_.recorded_trajectory_score_present
+                ? current_plan_.recorded_trajectory_score
+                : final_trajectory_score_;
+            const bool marker_durable =
+                publish_terminal_episode_once_unlocked(goalSucceeded, score);
+            // Retain checkpoint when marker persist fails so recovery can see it.
+            // Terminal status + no startLoop: must not re-execute steps. A later
+            // execute_goal stores a new plan_id and is not blocked by the retain.
+            if (marker_durable) {
+                if (!current_plan_.history_aging_done) {
+                    if (commit_history_aging_unlocked() && memory_) {
+                        memory_->deleteActivePlan(current_plan_.plan_id);
+                    }
+                } else if (memory_) {
+                    memory_->deleteActivePlan(current_plan_.plan_id);
+                }
+            }
+        }
+        run_post_disposition_experience_enrichment();
     }
 }
 
@@ -1307,6 +1389,7 @@ void ExecutiveController::decide_transition() {
                           << (reflection_count_ + 1) << "\n";
                 // Penalty polarity for the attempt being stored. The durable row
                 // stays ACTIVE with reflection_pending until the replacement exists.
+                // Reflection eligibility remains mechanical (score/budget/timeout only).
                 current_plan_.status = PlanStatus::FAILED;
                 reflection_handoff_ = true;
                 store_plan_history(score);
@@ -1314,12 +1397,32 @@ void ExecutiveController::decide_transition() {
                 if (!current_plan_.graph_reinforced) {
                     current_plan_.status = PlanStatus::ACTIVE;
                     lock.unlock();
-                    run_autonomous_experience_evaluation();
+                    // Slice B: Stage 2 before successor; Stage 3.1/CM1 enrich the
+                    // stored attempt without authorizing additional reasoning.
+                    (void)ensure_stage2_evaluation_durable();
+                    {
+                        std::lock_guard<std::mutex> refresh(mutex_);
+                        reconcile_trajectory_from_durable_unlocked();
+                        if (current_plan_.reflection_pending) {
+                            capture_working_trajectory_unlocked(current_plan_);
+                            (void)persist_current_plan_unlocked();
+                        }
+                    }
+                    run_post_disposition_experience_enrichment();
                     return;
                 }
                 auto reflection_meta = log_reflection_replan(score, reflection_count_);
                 lock.unlock();
-                run_autonomous_experience_evaluation();
+                (void)ensure_stage2_evaluation_durable();
+                {
+                    std::lock_guard<std::mutex> refresh(mutex_);
+                    reconcile_trajectory_from_durable_unlocked();
+                    if (current_plan_.reflection_pending) {
+                        capture_working_trajectory_unlocked(current_plan_);
+                        (void)persist_current_plan_unlocked();
+                    }
+                }
+                run_post_disposition_experience_enrichment();
                 emit_event(EventType::REFLECTION_REPLAN, "", reflection_meta);
                 continue_pending_reflection(nullptr);
                 return;
@@ -1342,13 +1445,34 @@ void ExecutiveController::decide_transition() {
             }
 
             final_trajectory_score_ = score;
+            // Slice B: durable Stage 2 assessment before terminal publication/deletion.
+            // Inference runs outside the mutex so abort remains responsive.
+            // Mechanical traj (store_plan_history) is already immutable SoT; abort
+            // must not rewrite it — only executive disposition stays ABORTED.
+            lock.unlock();
+            (void)ensure_stage2_evaluation_durable();
+            lock.lock();
+            if (state_ == ControllerState::ABORTED
+                || current_plan_.status == PlanStatus::ABORTED) {
+                // Abort won during/after Stage 2. Leave traj + Stage 2 evidence
+                // untouched; checkpoint remains ABORTED from abort(). No
+                // COMPLETED/FAILED publication or PLAN_COMPLETED|FAILED events.
+                return;
+            }
+            reconcile_trajectory_from_durable_unlocked();
             transition_to_unlocked(goalSucceeded ? ControllerState::COMPLETED : ControllerState::FAILED);
             emit_goal_cognitive_metrics_unlocked(goalSucceeded ? "completed" : "failed", score);
-            publish_episode_completed_unlocked(goalSucceeded, score);
-            if (memory_) memory_->deleteActivePlan(current_plan_.plan_id);
+            const bool marker_durable =
+                publish_terminal_episode_once_unlocked(goalSucceeded, score);
+            // Delete only when publication marker is durable. A retain after
+            // persist failure must not re-execute (terminal) or block a later
+            // execute_goal (new plan_id / newer active_plans row).
+            if (marker_durable && memory_) {
+                memory_->deleteActivePlan(current_plan_.plan_id);
+            }
 
             lock.unlock();
-            run_autonomous_experience_evaluation();
+            run_post_disposition_experience_enrichment();
             if (!history_meta.is_null()) {
                 emit_event(EventType::PLAN_HISTORY_STORED, "", history_meta);
             }
@@ -2963,7 +3087,129 @@ void parkForGraphCampaignHalt(const char* boundary) {
 
 } // namespace
 
-void ExecutiveController::run_autonomous_experience_evaluation() {
+ExecutiveController::Stage2EvalBoundaryResult
+ExecutiveController::ensure_stage2_evaluation_durable() {
+    Stage2EvalBoundaryResult out;
+    if (!memory_ || !llm_interface_) return out;
+
+    std::string traj_id;
+    std::string plan_id;
+    std::string session;
+    std::string task;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        traj_id = current_trajectory_.trajectory_id;
+        if (traj_id.empty() && !current_plan_.plan_id.empty()) {
+            traj_id = "traj-" + current_plan_.plan_id;
+        }
+        plan_id = current_plan_.plan_id;
+        session = session_id_;
+        task = mtcp_task_id_;
+    }
+    if (traj_id.empty()) return out;
+
+    auto loaded = memory_->loadTrajectory(traj_id);
+    if (!loaded) return out;
+    out.trajectory_found = true;
+
+    nlohmann::json traj_json;
+    try {
+        traj_json = nlohmann::json::parse(loaded->trajectory_json);
+    } catch (...) {
+        return out;
+    }
+    nlohmann::json capture =
+        traj_json.contains("capture") && traj_json["capture"].is_object()
+            ? traj_json["capture"]
+            : nlohmann::json::object();
+    capture = Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture));
+    const std::string success_key = "autonomous_infer:" + traj_id + ":0";
+    const std::string failed_key = "autonomous_infer_failed:" + traj_id + ":0";
+    const bool already_inferred =
+        Thoth::ExperienceEvaluation::historyHasEvidenceKey(capture["evaluation"], success_key)
+        || Thoth::ExperienceEvaluation::historyHasEvidenceKey(capture["evaluation"], failed_key);
+
+    if (already_inferred) {
+        // Repeating a durably saved evaluation: do not infer again and do not
+        // rewrite the durable trajectory through history storage.
+        out.already_durable = true;
+        out.assessment_available = true;
+        out.durable_save_ok = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (current_trajectory_.trajectory_id == traj_id
+                || current_trajectory_.trajectory_id.empty()) {
+                try {
+                    current_trajectory_ = Thoth::Trajectory::from_json(traj_json);
+                } catch (...) {
+                }
+            }
+        }
+        return out;
+    }
+
+    // Retrying an unsaved assessment: run Stage 2 infer outside the mutex.
+    out.inference_attempted = true;
+    if (stop_requested_.load()) {
+        return out;
+    }
+
+    const std::size_t budget =
+        Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config_);
+    const auto built = Thoth::ExperienceEvaluation::buildBudgetedEvaluationPrompt(
+        traj_json, budget, /*learning_reeval_only=*/false);
+    if (built.core_exceeds_budget) {
+        Thoth::ExperienceEvaluation::recordAutonomousInferFailed(
+            capture, traj_id, 0, /*core_exceeds_budget=*/true);
+    } else {
+        Thoth::GenerationCallContext call;
+        call.plan_id = plan_id;
+        call.session_id = session;
+        call.task_id = task;
+        call.call_type = "experience_eval";
+        Thoth::GenerationCallScope scope(call);
+        const Thoth::GenerationOutcome generated =
+            llm_interface_->generateCall(built.prompt, -1, {}, call);
+        bool applied = false;
+        if (generated.ok) {
+            applied = Thoth::ExperienceEvaluation::applyAutonomousInferResult(
+                capture,
+                traj_id,
+                generated.text,
+                0,
+                built.truncated,
+                built.core_exceeds_budget);
+        }
+        if (!applied) {
+            Thoth::ExperienceEvaluation::recordAutonomousInferFailed(capture, traj_id);
+        }
+    }
+    traj_json["capture"] = capture;
+    traj_json["capture_present"] = true;
+
+    // Assessment is available to disposition only when the trajectory-table
+    // write succeeds. A failed save leaves axes/history non-durable so a later
+    // recovery entry may retry once.
+    out.durable_save_ok = memory_->saveTrajectoryEvaluationJson(traj_id, traj_json.dump());
+    if (!out.durable_save_ok) {
+        out.assessment_available = false;
+        return out;
+    }
+    out.assessment_available = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (current_trajectory_.trajectory_id == traj_id
+            || current_trajectory_.trajectory_id.empty()) {
+            try {
+                current_trajectory_ = Thoth::Trajectory::from_json(traj_json);
+            } catch (...) {
+            }
+        }
+    }
+    return out;
+}
+
+void ExecutiveController::run_post_disposition_experience_enrichment() {
     if (!memory_ || !llm_interface_) return;
     std::string traj_id;
     std::string plan_id;
@@ -2980,71 +3226,6 @@ void ExecutiveController::run_autonomous_experience_evaluation() {
         task = mtcp_task_id_;
     }
     if (traj_id.empty()) return;
-
-    auto loaded = memory_->loadTrajectory(traj_id);
-    if (!loaded) return;
-    nlohmann::json traj_json;
-    try {
-        traj_json = nlohmann::json::parse(loaded->trajectory_json);
-    } catch (...) {
-        return;
-    }
-    nlohmann::json capture =
-        traj_json.contains("capture") && traj_json["capture"].is_object()
-            ? traj_json["capture"]
-            : nlohmann::json::object();
-    capture = Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture));
-    const std::string success_key = "autonomous_infer:" + traj_id + ":0";
-    const std::string failed_key = "autonomous_infer_failed:" + traj_id + ":0";
-    const bool already_inferred =
-        Thoth::ExperienceEvaluation::historyHasEvidenceKey(capture["evaluation"], success_key)
-        || Thoth::ExperienceEvaluation::historyHasEvidenceKey(capture["evaluation"], failed_key);
-
-    if (!already_inferred) {
-        const std::size_t budget =
-            Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config_);
-        const auto built = Thoth::ExperienceEvaluation::buildBudgetedEvaluationPrompt(
-            traj_json, budget, /*learning_reeval_only=*/false);
-        if (built.core_exceeds_budget) {
-            Thoth::ExperienceEvaluation::recordAutonomousInferFailed(
-                capture, traj_id, 0, /*core_exceeds_budget=*/true);
-        } else {
-            Thoth::GenerationCallContext call;
-            call.plan_id = plan_id;
-            call.session_id = session;
-            call.task_id = task;
-            call.call_type = "experience_eval";
-            Thoth::GenerationCallScope scope(call);
-            const Thoth::GenerationOutcome generated =
-                llm_interface_->generateCall(built.prompt, -1, {}, call);
-            bool applied = false;
-            if (generated.ok) {
-                applied = Thoth::ExperienceEvaluation::applyAutonomousInferResult(
-                    capture,
-                    traj_id,
-                    generated.text,
-                    0,
-                    built.truncated,
-                    built.core_exceeds_budget);
-            }
-            if (!applied) {
-                Thoth::ExperienceEvaluation::recordAutonomousInferFailed(capture, traj_id);
-            }
-        }
-        traj_json["capture"] = capture;
-        traj_json["capture_present"] = true;
-        (void)memory_->saveTrajectoryEvaluationJson(traj_id, traj_json.dump());
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (current_trajectory_.trajectory_id == traj_id
-                || current_trajectory_.trajectory_id.empty()) {
-                try {
-                    current_trajectory_ = Thoth::Trajectory::from_json(traj_json);
-                } catch (...) {
-                }
-            }
-        }
-    }
 
     // EGAR Stage 3.1: separate skeleton extraction call. Independent of whether
     // Stage 2 infer already succeeded or failed; interrupted extracts recover
@@ -3068,6 +3249,9 @@ void ExecutiveController::run_autonomous_experience_evaluation() {
                 Thoth::ExperienceSkeleton::ensureReasoningSkeletonsObject(std::move(capture_skel));
             if (!Thoth::ExperienceSkeleton::skeletonExtractionAlreadyAttempted(capture_skel,
                                                                                traj_id)) {
+                if (stop_requested_.load()) {
+                    return;
+                }
                 const std::size_t budget =
                     Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config_);
                 traj_skel["capture"] = capture_skel;
@@ -3134,6 +3318,11 @@ void ExecutiveController::run_autonomous_experience_evaluation() {
             }
         }
     }
+}
+
+void ExecutiveController::run_autonomous_experience_evaluation() {
+    (void)ensure_stage2_evaluation_durable();
+    run_post_disposition_experience_enrichment();
 }
 
 nlohmann::json ExecutiveController::store_plan_history(float success_score) {
@@ -3244,8 +3433,9 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
                 } catch (...) {
                 }
             }
-            // Autonomous infer runs after store_plan_history releases mutex_
-            // (see run_autonomous_experience_evaluation).
+            // Slice B: Stage 2 durable boundary runs after store_plan_history
+            // releases mutex_ (ensure_stage2_evaluation_durable). Repeated
+            // history storage must not rewrite an existing traj row.
 
             if (graphCampaignHaltEnabled("THOTH_HALT_AFTER_TRAJECTORY_COMMIT")) {
                 parkForGraphCampaignHalt("after_trajectory_commit");

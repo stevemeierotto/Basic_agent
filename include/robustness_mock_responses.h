@@ -8,6 +8,7 @@
 #ifndef THOTH_ROBUSTNESS_MOCK_RESPONSES_H
 #define THOTH_ROBUSTNESS_MOCK_RESPONSES_H
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -27,6 +28,12 @@ public:
     static std::optional<std::string> pop();
     static std::optional<std::string> popFailure();
     static std::size_t size();
+    /**
+     * Test hook: invoked outside the queue mutex after a successful pop.
+     * Used to abort mid-Stage-2 while generateCall holds the response.
+     */
+    static void setAfterPopHook(std::function<void()> hook);
+    static void clearAfterPopHook();
 };
 
 } // namespace Thoth

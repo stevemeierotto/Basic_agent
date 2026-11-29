@@ -235,6 +235,9 @@ public:
     /** Test hook: next saveTrajectoryEvaluationJson / combined CM1 traj write fails once. */
     void failNextTrajectorySaveForTests();
 
+    /** Test hook: next N storeActivePlan calls fail (decrements per attempt). */
+    void failNextActivePlanStoresForTests(int count = 1);
+
     std::shared_ptr<Thoth::MemoryRepository> getRepo() const;
 
     // Tier Constants
@@ -314,4 +317,5 @@ private:
     mutable std::shared_mutex mtx;     // protects data and repository access
     std::vector<TrajectoryIndexEntry> trajectory_index_; // Phase 7.7
     bool fail_next_trajectory_save_for_tests_ = false;
+    int fail_next_active_plan_store_count_ = 0;
 };

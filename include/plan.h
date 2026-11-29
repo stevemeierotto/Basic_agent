@@ -134,6 +134,9 @@ struct Plan {
     float recorded_trajectory_score = 0.0f;
     // True only after history-store aging commits with this marker.
     bool history_aging_done = false;
+    // Slice B: true after EpisodeCompleted was published for this terminal attempt.
+    // Prevents duplicate terminal publication during recovery.
+    bool episode_completed_published = false;
     // False when `retrieval_sets` was absent. An empty present list is a real value.
     bool retrieval_sets_present = false;
     std::vector<RetrievalSetRecord> retrieval_sets;

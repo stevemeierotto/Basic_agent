@@ -798,6 +798,11 @@ void Memory::failNextTrajectorySaveForTests() {
     fail_next_trajectory_save_for_tests_ = true;
 }
 
+void Memory::failNextActivePlanStoresForTests(int count) {
+    std::unique_lock lock(mtx);
+    fail_next_active_plan_store_count_ = std::max(0, count);
+}
+
 bool Memory::saveTrajectoryEvaluationJson(const std::string& trajectory_id,
                                           const std::string& trajectory_json) {
     std::unique_lock lock(mtx);
@@ -1317,6 +1322,10 @@ void Memory::storeStepMetric(const Thoth::MemoryRepository::StepMetricRecord& me
 bool Memory::storeActivePlan(const Thoth::MemoryRepository::ActivePlanRecord& plan) {
     std::unique_lock lock(mtx);
     if (!repo) return false;
+    if (fail_next_active_plan_store_count_ > 0) {
+        --fail_next_active_plan_store_count_;
+        return false;
+    }
     return repo->storeActivePlan(plan);
 }
 
