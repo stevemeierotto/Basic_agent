@@ -15,9 +15,11 @@
  * (Slice A: evaluation only; no lifecycle / reflection / strategy changes).
  *
  * Provisional goal_progress (same infer call): unresolved_reason,
- * further_reasoning_productive, next_action_or_blocker — model assessments only.
- * Progress fields are read only from the top-level infer JSON object; misplaced
- * nested copies must not become affirmative continuation signals.
+ * further_reasoning_productive, next_action_or_blocker, next_capability,
+ * next_tool — model assessments only. next_capability is a closed identifier
+ * (retrieval|llm|tool|external|none); next_tool is required when capability is
+ * tool. Progress fields are read only from the top-level infer JSON object;
+ * misplaced nested copies must not become affirmative continuation signals.
  *
  * Deferred: active answer-time / goal-confidence estimator (CM1 remains
  * estimator_status=none_active). No CM2. Surprise learning from prior
@@ -44,7 +46,7 @@
 namespace Thoth {
 namespace ExperienceEvaluation {
 
-inline constexpr int kSchemaVersion = 2;
+inline constexpr int kSchemaVersion = 3;
 
 /**
  * Application character budget for autonomous evaluation prompts.
@@ -79,13 +81,25 @@ inline nlohmann::json makeUnevaluatedAxis() {
     };
 }
 
-/** Provisional narrative fields for unresolved goals (not an axis polarity). */
+/** Closed next_capability values (must match AssessmentContinuation allowlist). */
+inline bool normalizeNextCapability(const std::string& raw, std::string& out) {
+    if (raw == "retrieval" || raw == "llm" || raw == "tool" || raw == "external"
+        || raw == "none") {
+        out = raw;
+        return true;
+    }
+    return false;
+}
+
+/** Provisional narrative + structured capability fields for unresolved goals. */
 inline nlohmann::json makeUnevaluatedGoalProgress() {
     return {
         {"status", "unevaluated"},
         {"unresolved_reason", ""},
         {"further_reasoning_productive", "unknown"},
         {"next_action_or_blocker", ""},
+        {"next_capability", ""},
+        {"next_tool", ""},
         {"provenance", {{"kind", "none"}, {"refs", nlohmann::json::array()}}},
         {"updated_at_ms", 0},
     };
@@ -355,18 +369,24 @@ inline AxisUpdate axisFromModelAssessment(const nlohmann::json& piece, std::int6
  * Parse provisional goal_progress from the same autonomous-infer JSON object.
  * Returns empty object when no usable fields are present (caller must not merge).
  *
- * Top-level only: unresolved_reason, further_reasoning_productive, and
- * next_action_or_blocker are read exclusively from the root object. Nested
- * copies (e.g. under goal_satisfaction) are ignored so misplaced or malformed
- * progress fields cannot become affirmative continuation signals.
+ * Top-level only: unresolved_reason, further_reasoning_productive,
+ * next_action_or_blocker, next_capability, and next_tool are read exclusively
+ * from the root object. Nested copies (e.g. under goal_satisfaction) are ignored
+ * so misplaced or malformed progress fields cannot become affirmative
+ * continuation signals. Malformed (non-string) capability/tool/productive values
+ * reject the entire progress object (fail closed).
  */
 inline nlohmann::json goalProgressFromModelAssessment(const nlohmann::json& parsed,
                                                       std::int64_t at_ms) {
     if (!parsed.is_object()) return nlohmann::json();
-    // Reject non-string top-level productive values (objects/arrays/bools/numbers).
-    if (parsed.contains("further_reasoning_productive")
-        && !parsed["further_reasoning_productive"].is_string()
-        && !parsed["further_reasoning_productive"].is_null()) {
+    // Reject non-string top-level productive / capability / tool values.
+    auto rejectNonString = [&](const char* key) {
+        return parsed.contains(key) && !parsed[key].is_string() && !parsed[key].is_null();
+    };
+    if (rejectNonString("further_reasoning_productive")
+        || rejectNonString("next_capability") || rejectNonString("next_tool")
+        || rejectNonString("next_action_or_blocker")
+        || rejectNonString("unresolved_reason")) {
         return nlohmann::json();
     }
     const std::string unresolved =
@@ -386,7 +406,24 @@ inline nlohmann::json goalProgressFromModelAssessment(const nlohmann::json& pars
             return nlohmann::json();
         }
     }
-    if (unresolved.empty() && next_action.empty() && !has_productive_key) {
+    std::string next_capability;
+    const bool has_capability_key =
+        parsed.contains("next_capability") && parsed["next_capability"].is_string();
+    if (has_capability_key) {
+        const std::string raw = parsed["next_capability"].get<std::string>();
+        if (!raw.empty() && !normalizeNextCapability(raw, next_capability)) {
+            // Unknown enum: persist raw for readability; Executive fails closed.
+            next_capability = raw;
+        } else if (raw.empty()) {
+            next_capability.clear();
+        }
+    }
+    const std::string next_tool =
+        parsed.contains("next_tool") && parsed["next_tool"].is_string()
+            ? parsed["next_tool"].get<std::string>()
+            : "";
+    if (unresolved.empty() && next_action.empty() && !has_productive_key
+        && !has_capability_key && next_tool.empty()) {
         return nlohmann::json();
     }
     return {
@@ -394,6 +431,8 @@ inline nlohmann::json goalProgressFromModelAssessment(const nlohmann::json& pars
         {"unresolved_reason", unresolved},
         {"further_reasoning_productive", productive},
         {"next_action_or_blocker", next_action},
+        {"next_capability", next_capability},
+        {"next_tool", next_tool},
         {"provenance",
          {{"kind", "model_assessment"}, {"refs", nlohmann::json::array()}}},
         {"updated_at_ms", at_ms},
@@ -463,8 +502,14 @@ inline EvalPromptBuildResult buildBudgetedEvaluationPrompt(
                 "Also provide provisional progress fields (model assessment only):\n"
                 "- unresolved_reason: why the goal remains unresolved (empty if satisfied).\n"
                 "- further_reasoning_productive: yes|no|unclear|unknown.\n"
-                "- next_action_or_blocker: identifiable next action or blocker (may be empty).\n"
+                "- next_action_or_blocker: short narrative next action or blocker "
+                "(may be empty when satisfied).\n"
+                "- next_capability: closed identifier retrieval|llm|tool|external|none "
+                "(empty when satisfied / no next step).\n"
+                "- next_tool: registered tool name when next_capability is tool; else empty.\n"
                 "These progress fields are provisional; they do not authorize another attempt.\n"
+                "next_capability must name the cognitive step kind, not paraphrase "
+                "next_action_or_blocker.\n"
                 "Respond with JSON ONLY:\n"
                 "{\"outcome_quality\":{\"polarity\":\"positive|negative|mixed|unknown\","
                 "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"},"
@@ -474,7 +519,9 @@ inline EvalPromptBuildResult buildBudgetedEvaluationPrompt(
                 "\"confidence\":\"low|medium|high\",\"rationale\":\"string\"},"
                 "\"unresolved_reason\":\"string\","
                 "\"further_reasoning_productive\":\"yes|no|unclear|unknown\","
-                "\"next_action_or_blocker\":\"string\"}\n"
+                "\"next_action_or_blocker\":\"string\","
+                "\"next_capability\":\"retrieval|llm|tool|external|none\","
+                "\"next_tool\":\"string\"}\n"
                 "Do not claim verification. Do not emit a verified field.\n"
                 "Positive goal_satisfaction requires compliance with the original goal's "
                 "requirements and constraints.\n"
@@ -483,7 +530,11 @@ inline EvalPromptBuildResult buildBudgetedEvaluationPrompt(
                 "further_reasoning_productive is yes only when additional cognitive work "
                 "within available capabilities could meaningfully advance an unresolved "
                 "objective (executing already-proposed external checks is not further "
-                "reasoning).\n\n";
+                "reasoning).\n"
+                "Use next_capability=retrieval for corpus re-query / gather evidence; "
+                "llm for further reasoning/synthesis without new retrieval; tool only "
+                "with a real registered tool name in next_tool; external when a human "
+                "or out-of-agent action is required; none when no next step applies.\n\n";
     }
 
     core << "[Goal]\n" << trajectory_json.value("goal", "") << "\n\n";
