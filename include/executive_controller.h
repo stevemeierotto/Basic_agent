@@ -75,15 +75,18 @@ public:
     std::string execute_goal(const std::string& goal,
                              const BenchmarkAttribution& benchmark = {},
                              const std::string& mtcp_task_id = {},
-                             const std::vector<std::string>& fixed_evidence_roots = {});
+                             const std::vector<std::string>& fixed_evidence_roots = {},
+                             const Plan* fixed_experimental_plan = nullptr);
 
     /** EGAR-LX fixed-evidence entry. Requires an existing evidence directory.
      *  Enables containment, then execute_goal with that directory's retrieval scope.
-     *  Production Run, /goal, and chat do not use this entry. */
+     *  Production Run, /goal, and chat do not use this entry.
+     *  Optional fixed_experimental_plan skips live create_plan (experimental). */
     std::string execute_fixed_evidence_goal(const std::string& goal,
                                             const std::string& evidence_directory,
                                             const BenchmarkAttribution& benchmark = {},
-                                            const std::string& mtcp_task_id = {});
+                                            const std::string& mtcp_task_id = {},
+                                            const Plan* fixed_experimental_plan = nullptr);
 
     /** E2 evaluation harness only — inject STRICT kernel context for RETRIEVAL dispatch (A4). */
     void set_e2_strict_eval_context(const SealedEpisodeInjectionLog* episode_log,

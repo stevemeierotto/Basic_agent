@@ -56,11 +56,13 @@ public:
     /**
      * One-shot EGAR-LX goal. Calls execute_fixed_evidence_goal and waits for
      * a terminal state. Does not use submitGoal, submitChat, or HTTP.
+     * Optional fixed_plan_path loads/validates a frozen plan (fail-closed).
      */
     bool runFixedEvidenceGoal(const std::string& goal,
                               const std::string& evidence_directory,
                               std::string& error,
-                              std::string& terminal_state);
+                              std::string& terminal_state,
+                              const std::string& fixed_plan_path = {});
 
     /**
      * One-shot GRAG index of one workspace directory. Does not use submitGoal,

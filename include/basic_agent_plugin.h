@@ -62,11 +62,12 @@ public:
         }
     }
 
-    /** One-shot EGAR-LX path. Does not use execute_goal. */
+    /** One-shot EGAR-LX path. Does not use chat/submitGoal. */
     bool runFixedEvidenceGoal(const std::string& goal,
                               const std::string& evidence_directory,
                               std::string& error,
-                              std::string& terminal_state);
+                              std::string& terminal_state,
+                              const Plan* fixed_experimental_plan = nullptr);
 
     /** One-shot GRAG directory index. Does not execute a goal. */
     bool indexWorkspaceDirectory(const std::string& path,

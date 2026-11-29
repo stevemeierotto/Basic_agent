@@ -10,6 +10,7 @@
 
 #include "../include/agent_context_retrieval.h"
 #include "../include/executive_controller.h"
+#include "../include/fixed_plan_run.h"
 
 #include <atomic>
 #include <chrono>
@@ -105,7 +106,8 @@ bool runFixedEvidenceGoal(ExecutiveController& controller,
                           const std::string& goal,
                           const std::string& evidence_directory,
                           std::string& error,
-                          std::string& terminal_state) {
+                          std::string& terminal_state,
+                          const Plan* fixed_experimental_plan) {
     terminal_state.clear();
     if (!goalTextUsable(goal)) {
         error = "goal text is empty";
@@ -120,8 +122,8 @@ bool runFixedEvidenceGoal(ExecutiveController& controller,
     }
 
     try {
-        const std::string accepted =
-            controller.execute_fixed_evidence_goal(goal, resolved_directory);
+        const std::string accepted = controller.execute_fixed_evidence_goal(
+            goal, resolved_directory, {}, "", fixed_experimental_plan);
         if (accepted.rfind("GOAL ACCEPTED:", 0) != 0) {
             error = accepted.empty() ? "fixed-evidence goal failed to start" : accepted;
             return false;
@@ -154,12 +156,42 @@ bool runFixedEvidenceGoalFile(ExecutiveController& controller,
                               const std::string& path,
                               const std::string& evidence_directory,
                               std::string& error,
-                              std::string& terminal_state) {
+                              std::string& terminal_state,
+                              const Plan* fixed_experimental_plan) {
     std::string goal;
     if (!readFixedEvidenceGoalFile(path, goal, error)) {
         return false;
     }
-    return runFixedEvidenceGoal(controller, goal, evidence_directory, error, terminal_state);
+    return runFixedEvidenceGoal(
+        controller, goal, evidence_directory, error, terminal_state, fixed_experimental_plan);
+}
+
+bool runFixedEvidenceGoalFileWithOptionalFixedPlan(ExecutiveController& controller,
+                                                   const std::string& goal_path,
+                                                   const std::string& evidence_directory,
+                                                   const std::string& fixed_plan_path,
+                                                   std::string& error,
+                                                   std::string& terminal_state) {
+    std::string goal;
+    if (!readFixedEvidenceGoalFile(goal_path, goal, error)) {
+        return false;
+    }
+    if (fixed_plan_path.empty()) {
+        return runFixedEvidenceGoal(
+            controller, goal, evidence_directory, error, terminal_state, nullptr);
+    }
+    Plan fixed_plan;
+    if (!loadFixedExperimentalPlanFile(fixed_plan_path, goal, fixed_plan, error)) {
+        terminal_state.clear();
+        return false;
+    }
+    return runFixedEvidenceGoal(
+        controller, goal, evidence_directory, error, terminal_state, &fixed_plan);
+}
+
+bool fixedEvidenceExecutionSucceeded(bool reached_terminal,
+                                     const std::string& terminal_state) {
+    return reached_terminal && terminal_state == "COMPLETED";
 }
 
 } // namespace Thoth

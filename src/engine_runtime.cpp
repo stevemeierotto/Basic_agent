@@ -13,12 +13,15 @@
 #include "../include/chat_turn_timing.h"
 #include "../include/decision_summary.h"
 #include "../include/conversation_authority.h"
+#include "../include/fixed_evidence_goal_run.h"
+#include "../include/fixed_plan_run.h"
 #include "../include/research_resources.h"
 #include "../include/graph_statistics.h"
 #include "../include/corpus_documents.h"
 #include "../include/corpus_create.h"
 #include "../include/engine_error.h"
 #include "../include/file_handler.h"
+#include "../include/plan.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -366,7 +369,8 @@ std::future<std::string> EngineRuntime::submitGoal(const std::string& session_id
 bool EngineRuntime::runFixedEvidenceGoal(const std::string& goal,
                                         const std::string& evidence_directory,
                                         std::string& error,
-                                        std::string& terminal_state) {
+                                        std::string& terminal_state,
+                                        const std::string& fixed_plan_path) {
     terminal_state.clear();
     if (!isReady() || !impl_ || !impl_->plugin) {
         error = "Engine is not ready.";
@@ -376,10 +380,37 @@ bool EngineRuntime::runFixedEvidenceGoal(const std::string& goal,
     auto promise = std::make_shared<std::promise<bool>>();
     std::future<bool> future = promise->get_future();
     try {
-        impl_->enqueue([this, goal, evidence_directory, &error, &terminal_state, promise]() {
+        impl_->enqueue([this,
+                        goal,
+                        evidence_directory,
+                        fixed_plan_path,
+                        &error,
+                        &terminal_state,
+                        promise]() {
             try {
-                const bool ok = impl_->plugin->runFixedEvidenceGoal(
-                    goal, evidence_directory, error, terminal_state);
+                bool ok = false;
+                if (fixed_plan_path.empty()) {
+                    ok = impl_->plugin->runFixedEvidenceGoal(
+                        goal, evidence_directory, error, terminal_state, nullptr);
+                } else {
+                    // Fail closed before the one-shot slot / create_plan path.
+                    Plan fixed_plan;
+                    if (!loadFixedExperimentalPlanFile(
+                            fixed_plan_path, goal, fixed_plan, error)) {
+                        terminal_state.clear();
+                        promise->set_value(false);
+                        return;
+                    }
+                    ok = impl_->plugin->runFixedEvidenceGoal(
+                        goal, evidence_directory, error, terminal_state, &fixed_plan);
+                    // Experimental fixed-plan callers must treat COMPLETED as
+                    // success; a terminal FAILED/ABORTED is not successful execution.
+                    if (ok && !Thoth::fixedEvidenceExecutionSucceeded(ok, terminal_state)) {
+                        error = "fixed-plan goal ended in " + terminal_state
+                            + " (not COMPLETED)";
+                        ok = false;
+                    }
+                }
                 promise->set_value(ok);
             } catch (...) {
                 promise->set_exception(std::current_exception());

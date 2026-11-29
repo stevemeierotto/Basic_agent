@@ -10,6 +10,8 @@
 #include "../include/engine_http_transport.h"
 #include "../include/engine_runtime.h"
 #include "../include/fixed_evidence_goal_run.h"
+#include "../include/fixed_plan_run.h"
+#include "../include/plan.h"
 #include "../include/runtime_bootstrap.h"
 #include "../include/workspace_index_run.h"
 
@@ -81,6 +83,7 @@ void printUsage(std::ostream& out) {
     out << "Usage: thoth-engine [--help] [--version]\n"
         << "       thoth-engine --execute \"<prompt>\"\n"
         << "       thoth-engine --fixed-evidence-goal PATH --evidence-directory DIR\n"
+        << "                    [--fixed-plan PLAN.json]\n"
         << "       thoth-engine --index-directory PATH\n"
         << "       thoth-engine --serve [--bind HOST] [--port PORT]\n"
         << "       thoth-engine\n"
@@ -91,6 +94,9 @@ void printUsage(std::ostream& out) {
         << "  --fixed-evidence-goal     Read one local goal file, run\n"
         << "                            execute_fixed_evidence_goal, and exit\n"
         << "  --evidence-directory      Authorized evidence directory for that goal\n"
+        << "  --fixed-plan              Optional experimental frozen RETRIEVAL→LLM\n"
+        << "                            plan JSON (requires --fixed-evidence-goal).\n"
+        << "                            Invalid plans fail closed (no live planning).\n"
         << "  --index-directory         Index one workspace directory, save\n"
         << "                            rag_index.bin, and exit\n"
         << "  --serve                   Run HTTP API server (Plan F)\n"
@@ -102,6 +108,7 @@ void printUsage(std::ostream& out) {
         << "  starts. The process uses THOTH_WORKSPACE_PATH and the existing\n"
         << "  inference environment, writes the usual workspace logs, and exits.\n"
         << "  One goal per process. Do not combine with --serve or --execute.\n"
+        << "  Optional --fixed-plan skips live planner generation for that goal.\n"
         << "  A one-shot container attaches to an existing llama network. Example:\n"
         << "    docker run --rm --network <llama-network> \\\n"
         << "      -e THOTH_WORKSPACE_PATH=/workspace -e THOTH_LOGS_PATH=/logs \\\n"
@@ -139,6 +146,7 @@ struct CliOptions {
     std::optional<std::string> executePrompt;
     std::optional<std::string> fixedEvidenceGoal;
     std::optional<std::string> evidenceDirectory;
+    std::optional<std::string> fixedPlan;
     std::optional<std::string> indexDirectory;
     Thoth::EngineHttpConfig http_config = Thoth::engineHttpConfigFromEnvironment();
     bool error = false;
@@ -228,6 +236,20 @@ CliOptions parseArgs(int argc, char** argv) {
             options.evidenceDirectory = argv[++i];
             continue;
         }
+        if (arg == "--fixed-plan") {
+            if (options.fixedPlan) {
+                std::cerr << "thoth-engine: one fixed plan per process\n";
+                options.error = true;
+                return options;
+            }
+            if (i + 1 >= argc) {
+                std::cerr << "thoth-engine: --fixed-plan requires a file path\n";
+                options.error = true;
+                return options;
+            }
+            options.fixedPlan = argv[++i];
+            continue;
+        }
         if (arg == "--index-directory") {
             if (options.indexDirectory) {
                 std::cerr << "thoth-engine: one index directory per process\n";
@@ -263,6 +285,10 @@ CliOptions parseArgs(int argc, char** argv) {
     }
     if (options.evidenceDirectory && !options.fixedEvidenceGoal) {
         std::cerr << "thoth-engine: --evidence-directory requires --fixed-evidence-goal\n";
+        options.error = true;
+    }
+    if (options.fixedPlan && !options.fixedEvidenceGoal) {
+        std::cerr << "thoth-engine: --fixed-plan requires --fixed-evidence-goal\n";
         options.error = true;
     }
     return options;
@@ -315,6 +341,14 @@ int main(int argc, char** argv) {
                 *options.evidenceDirectory, resolved_evidence_dir, error)) {
             std::cerr << "[thoth-engine] " << error << '\n';
             return 1;
+        }
+        if (options.fixedPlan) {
+            Plan fixed_plan;
+            if (!Thoth::loadFixedExperimentalPlanFile(
+                    *options.fixedPlan, fixed_goal, fixed_plan, error)) {
+                std::cerr << "[thoth-engine] " << error << '\n';
+                return 1;
+            }
         }
     }
 
@@ -386,12 +420,16 @@ int main(int argc, char** argv) {
         if (options.fixedEvidenceGoal) {
             std::string error;
             std::string terminal_state;
+            const std::string fixed_plan_path =
+                options.fixedPlan ? *options.fixedPlan : std::string{};
             if (!runtime->runFixedEvidenceGoal(
-                    fixed_goal, resolved_evidence_dir, error, terminal_state)) {
+                    fixed_goal, resolved_evidence_dir, error, terminal_state, fixed_plan_path)) {
                 std::cerr << "[thoth-engine] " << error << '\n';
                 runtime->shutdown();
                 return 1;
             }
+            // Without --fixed-plan, bool success means reached a terminal state.
+            // With --fixed-plan, EngineRuntime already requires COMPLETED.
             std::cout << "FIXED_EVIDENCE_GOAL " << terminal_state << '\n';
             runtime->shutdown();
             return 0;

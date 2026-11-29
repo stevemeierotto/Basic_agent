@@ -695,14 +695,15 @@ Thoth::IndexEnvironment BasicAgentPlugin::benchmarkIndexEnvironment() const {
 bool BasicAgentPlugin::runFixedEvidenceGoal(const std::string& goal,
                                            const std::string& evidence_directory,
                                            std::string& error,
-                                           std::string& terminal_state) {
+                                           std::string& terminal_state,
+                                           const Plan* fixed_experimental_plan) {
     if (!controller) {
         error = "controller unavailable";
         terminal_state.clear();
         return false;
     }
     return Thoth::runFixedEvidenceGoal(
-        *controller, goal, evidence_directory, error, terminal_state);
+        *controller, goal, evidence_directory, error, terminal_state, fixed_experimental_plan);
 }
 
 bool BasicAgentPlugin::indexWorkspaceDirectory(const std::string& path,

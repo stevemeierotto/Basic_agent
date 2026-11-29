@@ -13,6 +13,7 @@
 #include "../include/experience_provenance.h"
 #include "../include/agent_context_retrieval.h"
 #include "../include/fixed_evidence_containment.h"
+#include "../include/fixed_plan_run.h"
 #include "../include/generation_call.h"
 #include "../include/llm_interface.h"
 #include "../include/logger.h"
@@ -488,7 +489,8 @@ private:
 std::string ExecutiveController::execute_goal(const std::string& goal,
                                               const BenchmarkAttribution& benchmark,
                                               const std::string& mtcp_task_id,
-                                              const std::vector<std::string>& fixed_evidence_roots) {
+                                              const std::vector<std::string>& fixed_evidence_roots,
+                                              const Plan* fixed_experimental_plan) {
     // Admit before joining the previous loop so a newer goal keeps foreground
     // priority while that loop exits.
     ForegroundAdmission admission;
@@ -532,40 +534,70 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
     emit_event(EventType::STATE_CHANGED);
 
     nlohmann::json plan_reuse_meta;
+    nlohmann::json fixed_plan_meta;
     std::vector<EmbeddingFailureNotice> embedding_failures;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         update_goal_embedding_unlocked(goal, &embedding_failures);
 
-        // Phase 5: Plan History Reuse logic
-        std::string enhanced_goal = goal;
-        if (memory_ && rag_) {
-            const std::string live_pin = rag_->engine
-                ? rag_->engine->makeCompatibilityId()
-                : std::string();
-            auto past_plans = memory_->retrieveSimilarPlans(
-                goal_embedding_, Thoth::PlanReuse::kDefaultRetrieveLimit, live_pin);
-            if (!past_plans.empty()) {
-                enhanced_goal = goal + build_plan_reuse_context(past_plans);
-                plan_reused_ = true;
-                plan_reuse_meta = log_plan_reuse_injection(past_plans, "execute_goal");
+        if (fixed_experimental_plan != nullptr) {
+            // Experimental path: reuse the supplied plan object. Do not call
+            // planner_->create_plan or plan-reuse prompt augmentation.
+            current_plan_ = *fixed_experimental_plan;
+            current_plan_.goal = goal;
+            if (current_plan_.plan_id.empty()) {
+                current_plan_.plan_id = "fixed-plan-experimental";
             }
-        }
+            current_plan_.status = PlanStatus::ACTIVE;
+            current_plan_.current_index = 0;
+            current_plan_.reflection_pending = false;
+            current_plan_.created_at_ms = nowMs();
+            current_plan_.updated_at_ms = current_plan_.created_at_ms;
+            plan_reused_ = false;
+            fixed_plan_meta = {
+                {"fixed_plan", true},
+                {"plan_id", current_plan_.plan_id},
+                {"fixed_plan_sha256", Thoth::fixedExperimentalPlanSha256(current_plan_)},
+                {"retrieval_query", Thoth::fixedExperimentalRetrievalQuery(current_plan_)},
+                {"synthesis_task", Thoth::fixedExperimentalSynthesisTask(current_plan_)},
+            };
+            StructuredLogger::instance().log(
+                LogLevel::Info,
+                "controller",
+                "FIXED_PLAN_EXECUTION",
+                "Executing experimental fixed plan without live planner generation",
+                fixed_plan_meta);
+        } else {
+            // Phase 5: Plan History Reuse logic
+            std::string enhanced_goal = goal;
+            if (memory_ && rag_) {
+                const std::string live_pin = rag_->engine
+                    ? rag_->engine->makeCompatibilityId()
+                    : std::string();
+                auto past_plans = memory_->retrieveSimilarPlans(
+                    goal_embedding_, Thoth::PlanReuse::kDefaultRetrieveLimit, live_pin);
+                if (!past_plans.empty()) {
+                    enhanced_goal = goal + build_plan_reuse_context(past_plans);
+                    plan_reused_ = true;
+                    plan_reuse_meta = log_plan_reuse_injection(past_plans, "execute_goal");
+                }
+            }
 
-        const auto planStart = nowMs();
-        {
-            PlannerLogSessionGuard sessionGuard(session_id_);
-            Thoth::GenerationCallContext scopeContext;
-            scopeContext.task_id = mtcp_task_id_;
-            scopeContext.session_id = session_id_;
-            scopeContext.call_type = "plan";
-            Thoth::GenerationCallScope scope(scopeContext);
-            current_plan_ = planner_->create_plan(enhanced_goal);
+            const auto planStart = nowMs();
+            {
+                PlannerLogSessionGuard sessionGuard(session_id_);
+                Thoth::GenerationCallContext scopeContext;
+                scopeContext.task_id = mtcp_task_id_;
+                scopeContext.session_id = session_id_;
+                scopeContext.call_type = "plan";
+                Thoth::GenerationCallScope scope(scopeContext);
+                current_plan_ = planner_->create_plan(enhanced_goal);
+            }
+            planning_time_ms_ += nowMs() - planStart;
+            sync_planning_tokens_unlocked();
+            current_plan_.created_at_ms = nowMs();
+            current_plan_.updated_at_ms = current_plan_.created_at_ms;
         }
-        planning_time_ms_ += nowMs() - planStart;
-        sync_planning_tokens_unlocked();
-        current_plan_.created_at_ms = nowMs();
-        current_plan_.updated_at_ms = current_plan_.created_at_ms;
         bind_active_sets_to_plan_unlocked(current_plan_.plan_id);
         
         // Initialize Trajectory (Phase 7.3)
@@ -598,7 +630,11 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
     if (!plan_reuse_meta.is_null()) {
         emit_event(EventType::PLAN_REUSE_INJECTION, "", plan_reuse_meta);
     }
-    emit_event(EventType::PLAN_CREATED);
+    if (!fixed_plan_meta.is_null()) {
+        emit_event(EventType::PLAN_CREATED, "", fixed_plan_meta);
+    } else {
+        emit_event(EventType::PLAN_CREATED);
+    }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -611,14 +647,15 @@ std::string ExecutiveController::execute_fixed_evidence_goal(
     const std::string& goal,
     const std::string& evidence_directory,
     const BenchmarkAttribution& benchmark,
-    const std::string& mtcp_task_id) {
+    const std::string& mtcp_task_id,
+    const Plan* fixed_experimental_plan) {
     std::string resolved;
     std::string error;
     if (!resolveAuthorizedEvidenceDirectory(evidence_directory, resolved, error)) {
         return "FIXED_EVIDENCE_REJECTED: " + error;
     }
     FixedEvidenceContainment::enable();
-    return execute_goal(goal, benchmark, mtcp_task_id, {resolved});
+    return execute_goal(goal, benchmark, mtcp_task_id, {resolved}, fixed_experimental_plan);
 }
 
 void ExecutiveController::pause() {
