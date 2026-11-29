@@ -64,6 +64,8 @@ set(BASIC_AGENT_SOURCES
     src/executive_controller.cpp
     src/file_handler.cpp
     src/grag_scorer.cpp
+    src/c_direction_pilot.cpp
+    src/c_direction_pilot_execute.cpp
     src/grag_metrics.cpp
     src/index_manager.cpp
     src/agent_context_retrieval.cpp
@@ -212,6 +214,9 @@ target_link_libraries(run_robustness_suite PRIVATE basic_agent)
 
 add_executable(run_trajectory_ablation_benchmark src/run_trajectory_ablation_benchmark.cpp)
 target_link_libraries(run_trajectory_ablation_benchmark PRIVATE basic_agent)
+
+add_executable(run_c_direction_ablation src/run_c_direction_ablation.cpp)
+target_link_libraries(run_c_direction_ablation PRIVATE basic_agent)
 
 add_executable(run_episodic_learning_benchmark src/run_episodic_learning_benchmark.cpp)
 target_compile_definitions(run_episodic_learning_benchmark PRIVATE THOTH_E2_OFFICIAL_HARNESS=1)
