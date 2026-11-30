@@ -2262,6 +2262,7 @@ bool ExecutiveController::reinforce_plan_graph() {
         durable.reflection_pending = false;
         durable.reflection_count = reflection_count_;
         durable.continuation_reason.clear();
+        durable.continuation_brief.clear();
     }
 
     const int edge_count = static_cast<int>(reinforced.size());
@@ -2442,11 +2443,33 @@ bool ExecutiveController::try_begin_assessment_continuation_unlocked(
         return false;
     }
 
+    // Format the authorizing brief BEFORE incrementing the budget counter so the
+    // final authorized cycle retains Stage 2 fields. Persist with the latch;
+    // continue must never reclassify to rebuild this text.
+    const std::string traj_id = current_trajectory_.trajectory_id.empty()
+        ? ("traj-" + current_plan_.plan_id)
+        : current_trajectory_.trajectory_id;
+    const int cycle = reflection_count_ + 1;
+    const std::string authorizing_brief =
+        Thoth::AssessmentContinuation::formatContinuationBrief(
+            classification,
+            current_plan_.plan_id,
+            traj_id,
+            Thoth::AssessmentContinuation::kReasonAssessment,
+            cycle,
+            max_reflections_);
+    if (!Thoth::AssessmentContinuation::authorizingAssessmentBriefComplete(
+            authorizing_brief)) {
+        reflection_skip_reason_ = "continuation_brief_incomplete";
+        return false;
+    }
+
     current_plan_.status = PlanStatus::ACTIVE;
     current_plan_.reflection_pending = true;
     current_plan_.continuation_reason =
         Thoth::AssessmentContinuation::kReasonAssessment;
-    current_plan_.reflection_count = reflection_count_ + 1;
+    current_plan_.continuation_brief = authorizing_brief;
+    current_plan_.reflection_count = cycle;
     reflection_count_ = current_plan_.reflection_count;
     current_plan_.recorded_trajectory_score = score;
     current_plan_.recorded_trajectory_score_present = true;
@@ -2456,6 +2479,7 @@ bool ExecutiveController::try_begin_assessment_continuation_unlocked(
         // Fail closed: do not leave a half-latched continuation.
         current_plan_.reflection_pending = false;
         current_plan_.continuation_reason.clear();
+        current_plan_.continuation_brief.clear();
         current_plan_.status = PlanStatus::COMPLETED;
         reflection_count_ = std::max(0, reflection_count_ - 1);
         current_plan_.reflection_count = reflection_count_;
@@ -2476,6 +2500,7 @@ void ExecutiveController::fail_continuation_cleanly_unlocked(const std::string& 
                                                               float score) {
     current_plan_.reflection_pending = false;
     current_plan_.continuation_reason.clear();
+    current_plan_.continuation_brief.clear();
     current_plan_.status = PlanStatus::FAILED;
     current_plan_.updated_at_ms = nowMs();
     reflection_skip_reason_ = reason;
@@ -2531,12 +2556,15 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
         const std::string root_goal = Thoth::AssessmentContinuation::rootGoalFromPlanGoal(
             Thoth::cleanGoalForStorage(current_plan_.goal));
         if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment) {
-            // Slice C: preserve original goal; mandatory brief is separate core context.
+            // Slice C: preserve original goal; deliver the durable authorizing brief
+            // persisted at latch. Do not reclassify — final-cycle budget would
+            // strip Stage 2 fields (RCV-01/B defect).
             planner_goal = root_goal;
-            continuation_brief = build_continuation_brief_unlocked(
-                classify_assessment_continuation_unlocked());
-            if (continuation_brief.empty()) {
-                fail_continuation_cleanly_unlocked("continuation_brief_empty", score);
+            continuation_brief = current_plan_.continuation_brief;
+            if (!Thoth::AssessmentContinuation::authorizingAssessmentBriefComplete(
+                    continuation_brief)) {
+                fail_continuation_cleanly_unlocked("continuation_brief_incomplete", score);
+                continuation_brief.clear();
             }
         } else {
             // Mechanical reflection: keep historical goal-suffix contract used by
@@ -2555,7 +2583,8 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
     }
 
     if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment
-        && continuation_brief.empty()) {
+        && !Thoth::AssessmentContinuation::authorizingAssessmentBriefComplete(
+               continuation_brief)) {
         emit_event(EventType::PLAN_FAILED);
         return;
     }
@@ -2601,6 +2630,7 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
             Plan successor = new_plan;
             successor.goal = planner_goal;
             successor.continuation_reason.clear();
+            successor.continuation_brief.clear();
             successor.reflection_pending = false;
             successor.reflection_count = reflection_count_;
             successor.created_at_ms = nowMs();

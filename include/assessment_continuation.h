@@ -291,6 +291,27 @@ inline Classification classify(const nlohmann::json& evaluation,
     return out;
 }
 
+/**
+ * True when a durable assessment brief still carries the mandatory Stage 2
+ * fields required for planner delivery. Used at latch and continue; never a
+ * substitute for classify() authorization.
+ */
+inline bool authorizingAssessmentBriefComplete(const std::string& brief) {
+    if (trim(brief).empty()) return false;
+    auto valueAfter = [&](const char* key) -> std::string {
+        const auto pos = brief.find(key);
+        if (pos == std::string::npos) return {};
+        std::size_t i = pos + std::char_traits<char>::length(key);
+        while (i < brief.size() && (brief[i] == ' ' || brief[i] == '\t')) ++i;
+        std::size_t end = i;
+        while (end < brief.size() && brief[end] != '\n' && brief[end] != '\r') ++end;
+        return trim(brief.substr(i, end - i));
+    };
+    return !valueAfter("goal_satisfaction.polarity:").empty()
+        && !valueAfter("next_capability:").empty()
+        && !valueAfter("next_action_or_blocker:").empty();
+}
+
 inline std::string formatContinuationBrief(const Classification& c,
                                            const std::string& predecessor_plan_id,
                                            const std::string& predecessor_traj_id,

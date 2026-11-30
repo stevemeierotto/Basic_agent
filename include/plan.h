@@ -133,6 +133,12 @@ struct Plan {
      * "" | "mechanical_reflection" | "assessment_guided". Durable on checkpoint.
      */
     std::string continuation_reason;
+    /**
+     * Slice C: authorizing assessment brief formatted at latch time.
+     * Durable with the continuation latch; never rebuilt by reclassify on continue.
+     * Empty when not assessment-latched. Cleared with the latch.
+     */
+    std::string continuation_brief;
     // Absent on plans saved before reflection recovery. When present, resume
     // uses this value instead of recalculating the reflection sentence.
     bool recorded_trajectory_score_present = false;

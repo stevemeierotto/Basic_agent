@@ -132,6 +132,9 @@ nlohmann::json Plan::to_json() const {
     if (!continuation_reason.empty()) {
         j["continuation_reason"] = continuation_reason;
     }
+    if (!continuation_brief.empty()) {
+        j["continuation_brief"] = continuation_brief;
+    }
     if (recorded_trajectory_score_present) {
         j["recorded_trajectory_score"] = recorded_trajectory_score;
     }
@@ -210,6 +213,9 @@ Plan Plan::from_json(const nlohmann::json& j) {
     }
     if (j.contains("continuation_reason") && j["continuation_reason"].is_string()) {
         plan.continuation_reason = j["continuation_reason"].get<std::string>();
+    }
+    if (j.contains("continuation_brief") && j["continuation_brief"].is_string()) {
+        plan.continuation_brief = j["continuation_brief"].get<std::string>();
     }
     if (j.contains("recorded_trajectory_score") && j["recorded_trajectory_score"].is_number()) {
         plan.recorded_trajectory_score_present = true;
