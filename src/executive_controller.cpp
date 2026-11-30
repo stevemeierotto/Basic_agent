@@ -33,6 +33,7 @@
 #include "../include/config.h"
 #include "../include/reflection_utils.h"
 #include "../include/assessment_continuation.h"
+#include "../include/predecessor_lineage.h"
 #include "../include/llm_timeout_policy.h"
 #include "../include/graph_refiner.h"
 #include "../include/grag_diagnostics.h"
@@ -157,7 +158,7 @@ static void cognatePlanRecordFromPlan(const Plan& plan, MemoryRepository::Cognat
     record.updated_at = plan.updated_at_ms;
 }
 
-static StepExecutionContext buildStepExecutionContext(const Plan& plan) {
+static StepExecutionContext buildStepExecutionContext(const Plan& plan, Memory* memory) {
     StepExecutionContext ctx;
     auto [cleanGoal, _] = splitPlanReuseInjection(plan.goal);
     ctx.goal = cleanGoal;
@@ -171,6 +172,22 @@ static StepExecutionContext buildStepExecutionContext(const Plan& plan) {
             step.description,
             step.result
         });
+    }
+    if (memory && plan.experience_capture_present
+        && plan.experience_capture.contains("predecessor_trajectory_id")) {
+        const std::string pred =
+            plan.experience_capture.value("predecessor_trajectory_id", "");
+        if (!pred.empty()) {
+            auto digest = Thoth::PredecessorLineage::buildDigest(
+                pred,
+                Thoth::PredecessorLineage::loaderFromMemory(memory),
+                Thoth::PredecessorLineage::kMaxLineageChars);
+            ctx.predecessor_lineage = std::move(digest.text);
+            ctx.predecessor_lineage_provenance = std::move(digest.provenance);
+            if (digest.truncated) {
+                ctx.predecessor_lineage_provenance["build_truncated"] = true;
+            }
+        }
     }
     return ctx;
 }
@@ -1609,7 +1626,7 @@ void ExecutiveController::decide_transition() {
         }
 
         plan_id_for_dispatch = current_plan_.plan_id;
-        execution_context = buildStepExecutionContext(current_plan_);
+        execution_context = buildStepExecutionContext(current_plan_, memory_.get());
         attachEmbeddingSnapshot_unlocked(execution_context);
         execution_context.e2_strict_episode_log = e2_strict_episode_log_;
         execution_context.e2_eval_config = e2_eval_config_;
@@ -1854,7 +1871,7 @@ nlohmann::json ExecutiveController::dispatch_step(PlanStep& step) {
         return {{"status", "error"}, {"error_message", "WorkflowEngine not available"}};
     }
     const StepExecutionContext context = [&]() {
-        StepExecutionContext ctx = buildStepExecutionContext(current_plan_);
+        StepExecutionContext ctx = buildStepExecutionContext(current_plan_, memory_.get());
         attachEmbeddingSnapshot_unlocked(ctx);
         ctx.e2_strict_episode_log = e2_strict_episode_log_;
         ctx.e2_eval_config = e2_eval_config_;
@@ -2519,6 +2536,7 @@ void ExecutiveController::fail_continuation_cleanly_unlocked(const std::string& 
 void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admission) {
     std::string planner_goal;
     std::string continuation_brief;
+    std::string predecessor_lineage;
     std::string plannerSessionId;
     std::string reflectionTask;
     std::string continuation_reason;
@@ -2578,6 +2596,20 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
                     classify_assessment_continuation_unlocked());
             }
         }
+        // Bounded lineage from durable predecessor traj (+ earlier hops via links).
+        {
+            const std::string pred_traj =
+                current_trajectory_.trajectory_id.empty()
+                    ? ("traj-" + current_plan_.plan_id)
+                    : current_trajectory_.trajectory_id;
+            if (memory_ && !pred_traj.empty()) {
+                auto digest = Thoth::PredecessorLineage::buildDigest(
+                    pred_traj,
+                    Thoth::PredecessorLineage::loaderFromMemory(memory_.get()),
+                    Thoth::PredecessorLineage::kMaxLineageChars);
+                predecessor_lineage = std::move(digest.text);
+            }
+        }
         plannerSessionId = session_id_;
         reflectionTask = mtcp_task_id_;
     }
@@ -2609,7 +2641,8 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
         scopeContext.call_type = "plan";
         scopeContext.reflection = true;
         Thoth::GenerationCallScope scope(scopeContext);
-        new_plan = planner_->create_plan(planner_goal, continuation_brief);
+        new_plan = planner_->create_plan(
+            planner_goal, continuation_brief, predecessor_lineage);
     }
 
     {

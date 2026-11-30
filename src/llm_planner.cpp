@@ -255,11 +255,17 @@ std::string LLMPlanner::generate_uuid() {
 }
 
 Plan LLMPlanner::create_plan(const std::string& goal) {
-    return create_plan(goal, std::string());
+    return create_plan(goal, std::string(), std::string());
 }
 
 Plan LLMPlanner::create_plan(const std::string& goal,
                              const std::string& continuation_core_context) {
+    return create_plan(goal, continuation_core_context, std::string());
+}
+
+Plan LLMPlanner::create_plan(const std::string& goal,
+                             const std::string& continuation_core_context,
+                             const std::string& predecessor_lineage_context) {
     Plan plan;
     plan.plan_id = generate_uuid();
     plan.goal = goal;
@@ -385,7 +391,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
     Thoth::PlannerPromptMetrics prompt_metrics;
     std::string prompt = prompt_factory_->buildPlanPrompt(
         prompt_goal, strategy_context, past_experience, &prompt_metrics,
-        continuation_core_context);
+        continuation_core_context, predecessor_lineage_context);
     if (plan_reuse_in_goal) {
         prompt_metrics.plan_reuse_bytes = reuse_block.size();
     }
@@ -401,6 +407,8 @@ Plan LLMPlanner::create_plan(const std::string& goal,
             {"schema_bytes", prompt_metrics.schema_bytes},
             {"goal_bytes", prompt_metrics.goal_bytes},
             {"continuation_bytes", prompt_metrics.continuation_bytes},
+            {"lineage_bytes", prompt_metrics.lineage_bytes},
+            {"lineage_truncated", prompt_metrics.lineage_truncated},
             {"strategy_bytes", prompt_metrics.strategy_bytes},
             {"trajectory_bytes", prompt_metrics.trajectory_bytes},
             {"plan_reuse_bytes", prompt_metrics.plan_reuse_bytes},

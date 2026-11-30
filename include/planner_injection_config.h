@@ -68,6 +68,9 @@ struct PlannerPromptMetrics {
     std::size_t goal_bytes = 0;
     /** Slice C mandatory continuation brief (core; never experience-dropped). */
     std::size_t continuation_bytes = 0;
+    /** Truncatable predecessor lineage digest (not protected core). */
+    std::size_t lineage_bytes = 0;
+    bool lineage_truncated = false;
     std::size_t strategy_bytes = 0;
     std::size_t trajectory_bytes = 0;
     std::size_t plan_reuse_bytes = 0;

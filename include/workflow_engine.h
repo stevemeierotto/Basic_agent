@@ -59,6 +59,13 @@ struct StepExecutionContext {
     std::string task_id;
     std::string session_id;
     std::vector<PriorStepContext> prior_steps;
+    /**
+     * Bounded predecessor lineage digest (four epistemic sections). Empty when
+     * the plan has no predecessor_trajectory_id or the load yields nothing.
+     * Truncatable; never shrinks fresh [Retrieved Context].
+     */
+    std::string predecessor_lineage;
+    nlohmann::json predecessor_lineage_provenance = nlohmann::json::object();
     /** C7 Phase 3: snapshot G/C/T at dispatch — safe for parallel RETRIEVAL. */
     std::vector<float> goal_embedding;
     std::vector<float> current_embedding;

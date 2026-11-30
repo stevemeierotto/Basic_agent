@@ -31,6 +31,7 @@
 #include "../include/plan_reuse_config.h"
 #include "../include/experience_provenance.h"
 #include "../include/experience_capture.h"
+#include "../include/predecessor_lineage.h"
 #include "../include/grag_scorer.h"
 #include "../include/logger.h"
 #include <chrono>
@@ -756,7 +757,8 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
                                     std::vector<std::string>* includedContentSha256Out,
                                     SynthesisExperienceAudit* experienceAuditOut,
                                     nlohmann::json* includedEvidenceOut,
-                                    IntermediateConclusionProvenance* intermediateOut) {
+                                    IntermediateConclusionProvenance* intermediateOut,
+                                    nlohmann::json* predecessorLineageProvOut) {
     std::string goal = context.goal;
     if (!goal.empty()) {
         auto [cleanGoal, _] = Thoth::splitPlanReuseInjection(goal);
@@ -808,7 +810,8 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     const std::string taskFooterText = taskFooterPart.str();
     const std::size_t baseBytes = goalText.size() + retrievedText.size() + taskFooterText.size();
 
-    // Intermediate conclusions consume leftover budget after evidence; never shrink retrieval.
+    // Leftover after fresh retrieval: in-plan intermediate conclusions first
+    // (existing priority), then truncatable predecessor lineage, then experience.
     IntermediateConclusionProvenance intermediateProv;
     const std::size_t remainingAfterBase =
         (maxContext > baseBytes) ? (maxContext - baseBytes) : 0;
@@ -816,6 +819,63 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         context.prior_steps, remainingAfterBase, intermediateProv);
     if (intermediateOut) {
         *intermediateOut = intermediateProv;
+    }
+
+    const std::size_t remainingAfterIntermediate =
+        (remainingAfterBase > intermediateText.size())
+            ? (remainingAfterBase - intermediateText.size())
+            : 0;
+
+    // Lineage delivery uses the same none|full|partial|omitted vocabulary as
+    // intermediate conclusions (source_chars / delivered_chars / truncated).
+    std::string lineageText;
+    nlohmann::json lineageProv = context.predecessor_lineage_provenance.is_object()
+        ? context.predecessor_lineage_provenance
+        : nlohmann::json::object();
+    const std::string& lineageSource = context.predecessor_lineage;
+    const int lineageSourceChars = static_cast<int>(lineageSource.size());
+    lineageProv["source_chars"] = lineageSourceChars;
+    if (lineageSource.empty()) {
+        lineageProv["delivery"] = "none";
+        lineageProv["synthesis_delivery"] = "none";
+        lineageProv["delivered_chars"] = 0;
+        lineageProv["truncated"] = false;
+    } else if (remainingAfterIntermediate == 0) {
+        lineageProv["delivery"] = "omitted";
+        lineageProv["synthesis_delivery"] = "omitted";
+        lineageProv["delivered_chars"] = 0;
+        lineageProv["truncated"] = false;
+    } else {
+        const std::size_t lineageCap = std::min(
+            remainingAfterIntermediate, Thoth::PredecessorLineage::kMaxLineageChars);
+        if (lineageSource.size() <= lineageCap) {
+            lineageText = lineageSource;
+            if (!lineageText.empty() && lineageText.back() != '\n') {
+                lineageText.push_back('\n');
+            }
+            // Trailing newline may push one char over cap — treat as full if body fit.
+            if (lineageText.size() > lineageCap) {
+                lineageText = Thoth::capInjectionText(lineageSource, lineageCap);
+                lineageProv["delivery"] = "partial";
+                lineageProv["synthesis_delivery"] = "partial";
+                lineageProv["truncated"] = true;
+            } else {
+                lineageProv["delivery"] = "full";
+                lineageProv["synthesis_delivery"] = "full";
+                lineageProv["truncated"] = false;
+            }
+        } else {
+            lineageText = Thoth::capInjectionText(lineageSource, lineageCap);
+            if (!lineageText.empty() && lineageText.back() != '\n'
+                && lineageText.size() < lineageCap) {
+                lineageText.push_back('\n');
+            }
+            lineageProv["delivery"] = lineageText.empty() ? "omitted" : "partial";
+            lineageProv["synthesis_delivery"] = lineageProv["delivery"];
+            lineageProv["truncated"] = !lineageText.empty();
+        }
+        lineageProv["delivered_chars"] = static_cast<int>(lineageText.size());
+        lineageProv["synthesis_bytes"] = lineageText.size();
     }
 
     SynthesisExperienceAudit audit;
@@ -826,10 +886,9 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         audit.mode = "off";
         audit.skip_reason = "flag_off";
     } else {
-        const std::size_t usedByIntermediate = intermediateText.size();
         const std::size_t remaining =
-            (remainingAfterBase > usedByIntermediate)
-                ? (remainingAfterBase - usedByIntermediate)
+            (remainingAfterIntermediate > lineageText.size())
+                ? (remainingAfterIntermediate - lineageText.size())
                 : 0;
         experienceText = buildSynthesisExperienceSection(
             mode, goal, context, memory, rag, remaining, audit);
@@ -839,8 +898,13 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         *experienceAuditOut = audit;
     }
 
+    if (predecessorLineageProvOut) {
+        *predecessorLineageProvOut = lineageProv;
+    }
+
     std::ostringstream prompt;
-    prompt << goalText << retrievedText << intermediateText << experienceText << taskFooterText;
+    prompt << goalText << retrievedText << intermediateText << lineageText
+           << experienceText << taskFooterText;
     return prompt.str();
 }
 
@@ -1291,6 +1355,7 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
         nlohmann::json includedEvidence = nlohmann::json::array();
         SynthesisExperienceAudit experienceAudit;
         IntermediateConclusionProvenance intermediateProv;
+        nlohmann::json lineageProv;
         const std::string prompt = buildLLMSynthesisPrompt(
             step,
             context,
@@ -1301,7 +1366,8 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
             &includedContentSha256,
             &experienceAudit,
             &includedEvidence,
-            &intermediateProv);
+            &intermediateProv,
+            &lineageProv);
         if (prompt.empty()) {
             result.success = false;
             result.error_message = "Empty LLM synthesis prompt";
@@ -1342,6 +1408,7 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
                 {"included_intermediate_conclusions", intermediateProv.included},
                 {"intermediate_conclusions_delivery", intermediateProv.delivery},
                 {"intermediate_conclusions_truncated", intermediateProv.truncated},
+                {"predecessor_lineage_provenance", lineageProv},
                 {"conclusion_kind", "model_generated"},
                 {"synthesis_trajectory_injection", experienceAudit.toJson()},
                 {"data", {{"response", "Mock LLM synthesis for tests"},
@@ -1421,6 +1488,7 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
             {"included_intermediate_conclusions", intermediateProv.included},
             {"intermediate_conclusions_delivery", intermediateProv.delivery},
             {"intermediate_conclusions_truncated", intermediateProv.truncated},
+            {"predecessor_lineage_provenance", lineageProv},
             {"conclusion_kind", "model_generated"},
             {"synthesis_trajectory_injection", experienceAudit.toJson()},
             {"data", {{"response", response}, {"prompt_chars", prompt.size()}}}};

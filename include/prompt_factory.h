@@ -104,7 +104,8 @@ public:
                                 const std::string& strategy_context,
                                 const std::string& past_experience,
                                 Thoth::PlannerPromptMetrics* metrics = nullptr,
-                                const std::string& continuation_core_context = "");
+                                const std::string& continuation_core_context = "",
+                                const std::string& predecessor_lineage_context = "");
 
     std::string buildRevisionPrompt(const std::string& goal,
                                     const std::string& existing_plan_json,

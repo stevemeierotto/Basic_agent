@@ -1,6 +1,7 @@
 #include "../include/prompt_factory.h"
 #include "../include/tools.h"
 #include "../include/planner_injection_config.h"
+#include "../include/predecessor_lineage.h"
 #include "../include/goal_text_utils.h"
 #include "../include/chat_prompt_config.h"
 #include "../include/logger.h"
@@ -71,7 +72,8 @@ std::string assemblePlannerPrompt(const std::string& rules,
                                    const std::string& past_experience,
                                    std::size_t totalBudget,
                                    Thoth::PlannerPromptMetrics* metrics,
-                                   const std::string& continuation_core_context = "") {
+                                   const std::string& continuation_core_context = "",
+                                   const std::string& predecessor_lineage_context = "") {
     const std::string rulesBlock = "Rules:\n" + rules;
     const std::string schemaBlock = "Schema:\n" + schema;
     std::string continuationBlock;
@@ -91,27 +93,60 @@ std::string assemblePlannerPrompt(const std::string& rules,
     }
 
     // Rules/Schema/Goal/Continuation are protected core — never experience-dropped.
+    // Predecessor lineage is truncatable (not core; never fails continuation).
     const std::size_t coreBytes =
         rulesBlock.size() + 2 + schemaBlock.size() + 2 + goalBlock.size() + 2
         + (continuationBlock.empty() ? 0 : (continuationBlock.size() + 2));
     const bool coreExceedsBudget = coreBytes > totalBudget;
     const bool continuationUndeliverable =
         !continuation_core_context.empty() && coreExceedsBudget;
-    const std::size_t experienceBudget =
+    std::size_t remaining =
         (coreExceedsBudget || coreBytes >= totalBudget) ? 0 : (totalBudget - coreBytes);
+
+    std::string lineageBlock;
+    bool lineageTruncated = false;
+    std::size_t lineageBytesRaw = predecessor_lineage_context.size();
+    if (!predecessor_lineage_context.empty() && remaining > 0) {
+        const std::string header = "Predecessor Lineage Context:\n";
+        const std::size_t lineageCap = std::min(remaining, Thoth::PredecessorLineage::kMaxLineageChars);
+        if (header.size() >= lineageCap) {
+            lineageTruncated = true;
+        } else {
+            const std::size_t bodyCap = lineageCap - header.size();
+            std::string body = predecessor_lineage_context;
+            if (body.size() > bodyCap) {
+                body = Thoth::capInjectionText(body, bodyCap);
+                lineageTruncated = true;
+            }
+            lineageBlock = header + body;
+            if (lineageBlock.size() > remaining) {
+                lineageBlock = Thoth::capInjectionText(lineageBlock, remaining);
+                lineageTruncated = true;
+            }
+            remaining = (remaining > lineageBlock.size() + 2)
+                ? (remaining - lineageBlock.size() - 2)
+                : 0;
+        }
+    } else if (!predecessor_lineage_context.empty() && remaining == 0) {
+        lineageTruncated = true;
+    }
+
     std::string experienceBlock = experience.str();
     bool experienceDropped = false;
-    if (experienceBudget == 0 && !experienceBlock.empty()) {
+    if (remaining == 0 && !experienceBlock.empty()) {
         experienceBlock.clear();
         experienceDropped = true;
-    } else if (experienceBlock.size() > experienceBudget) {
-        experienceBlock = Thoth::capInjectionText(experienceBlock, experienceBudget);
+    } else if (experienceBlock.size() > remaining) {
+        experienceBlock = Thoth::capInjectionText(experienceBlock, remaining);
     }
 
     std::ostringstream prompt;
     prompt << rulesBlock << "\n\n" << schemaBlock << "\n\n" << goalBlock;
     if (!continuationBlock.empty() && !continuationUndeliverable) {
         prompt << "\n\n" << continuationBlock;
+    }
+    if (!lineageBlock.empty()) {
+        prompt << "\n\n" << lineageBlock;
     }
     if (!experienceBlock.empty()) {
         prompt << "\n\n" << experienceBlock;
@@ -122,6 +157,8 @@ std::string assemblePlannerPrompt(const std::string& rules,
         metrics->schema_bytes = schemaBlock.size();
         metrics->goal_bytes = goalBlock.size();
         metrics->continuation_bytes = continuation_core_context.size();
+        metrics->lineage_bytes = lineageBytesRaw;
+        metrics->lineage_truncated = lineageTruncated;
         metrics->strategy_bytes = strategy_context.size();
         metrics->trajectory_bytes = past_experience.size();
         metrics->plan_reuse_bytes = 0;
@@ -517,7 +554,8 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
                                             const std::string& strategy_context,
                                             const std::string& past_experience,
                                             Thoth::PlannerPromptMetrics* metrics,
-                                            const std::string& continuation_core_context) {
+                                            const std::string& continuation_core_context,
+                                            const std::string& predecessor_lineage_context) {
     const std::string templateStr = loadTemplate("plan_generation.tmpl", kDefaultPlanGenerationTemplate);
 
     std::string rules = extractSection(templateStr, "Rules:\n", "Schema:\n");
@@ -537,6 +575,9 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
     // Cap continuation briefly but keep it mandatory — undeliverable if still over core budget.
     const std::string cappedContinuation = Thoth::capInjectionText(
         continuation_core_context, Thoth::PlannerInjection::kMaxGoalChars);
+    // Lineage is truncatable (separate from protected continuation).
+    const std::string cappedLineage = Thoth::capInjectionText(
+        predecessor_lineage_context, Thoth::PredecessorLineage::kMaxLineageChars);
 
     const std::string cappedStrategy =
         Thoth::capInjectionText(strategy_context, Thoth::PlannerInjection::kMaxStrategyContextChars);
@@ -545,7 +586,8 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
 
     const size_t budget = std::max(config.maxContextLength, Thoth::PlannerInjection::kMinPlanPromptBudget);
     return assemblePlannerPrompt(
-        rules, schema, goalBlock, cappedStrategy, cappedPast, budget, metrics, cappedContinuation);
+        rules, schema, goalBlock, cappedStrategy, cappedPast, budget, metrics,
+        cappedContinuation, cappedLineage);
 }
 
 std::string PromptFactory::buildRevisionPrompt(const std::string& goal,
