@@ -44,7 +44,8 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
                                                    const std::vector<float>& t_emb,
                                                    GragDiagnostics* outDiagnostics,
                                                    const Thoth::RetrievalScope* retrievalScope,
-                                                   Thoth::RetrievalTrace* outTrace) {
+                                                   Thoth::RetrievalTrace* outTrace,
+                                                   bool suppress_directional_embeddings) {
     // A5.0b — runtime diagnostic fuse: STRICT eval context must not reach heuristics.
     Thoth::guardAgainstStrictHeuristicRetrieval(activeE2EvalConfig_);
 
@@ -85,10 +86,19 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
         }
     };
 
-    // Use passed embeddings if provided, otherwise fallback to internal state
-    const std::vector<float>& activeGoal = g_emb.empty() ? goalEmbedding : g_emb;
-    const std::vector<float>& activeCurrent = c_emb.empty() ? currentEmbedding : c_emb;
-    const std::vector<float>& activeTraj = t_emb.empty() ? trajectoryEmbedding : t_emb;
+    // Use passed embeddings if provided, otherwise fallback to internal state.
+    // suppress_directional_embeddings: keep G/C/T empty for this call (query-focused
+    // GRAG path via empty D → alpha=0). Do not fall back to pipeline embeddings.
+    static const std::vector<float> kEmptyEmbedding;
+    const std::vector<float>& activeGoal = suppress_directional_embeddings
+        ? kEmptyEmbedding
+        : (g_emb.empty() ? goalEmbedding : g_emb);
+    const std::vector<float>& activeCurrent = suppress_directional_embeddings
+        ? kEmptyEmbedding
+        : (c_emb.empty() ? currentEmbedding : c_emb);
+    const std::vector<float>& activeTraj = suppress_directional_embeddings
+        ? kEmptyEmbedding
+        : (t_emb.empty() ? trajectoryEmbedding : t_emb);
 
     // Sync weights
     if (config && retrievalConfig.mode == RetrievalMode::AUTO) {

@@ -48,7 +48,8 @@ public:
                                             const std::vector<float>& t_emb = {},
                                             GragDiagnostics* outDiagnostics = nullptr,
                                             const Thoth::RetrievalScope* retrievalScope = nullptr,
-                                            Thoth::RetrievalTrace* outTrace = nullptr);
+                                            Thoth::RetrievalTrace* outTrace = nullptr,
+                                            bool suppress_directional_embeddings = false);
 
     // Simple textual query
     std::string query(const std::string& queryStr);

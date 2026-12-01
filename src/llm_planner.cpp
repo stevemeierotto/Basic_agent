@@ -128,6 +128,7 @@ bool isSchemaAssessmentReason(const std::string& reason) {
         || reason.rfind("First RETRIEVAL step", 0) == 0
         || reason.rfind("Plan must contain", 0) == 0
         || reason.rfind("RETRIEVAL step requires", 0) == 0
+        || reason.rfind("RETRIEVAL step '", 0) == 0
         || reason.rfind("Duplicate step_id", 0) == 0
         || reason.rfind("Unknown depends_on", 0) == 0
         || reason.rfind("Dependency cycle", 0) == 0;

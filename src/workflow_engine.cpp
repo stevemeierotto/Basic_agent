@@ -34,6 +34,7 @@
 #include "../include/predecessor_lineage.h"
 #include "../include/grag_scorer.h"
 #include "../include/logger.h"
+#include "../include/retrieval_step_query.h"
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -1179,23 +1180,38 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
             return executeTool(step);
         }
 
-        std::string query;
         int topK = 5;
         if (step.payload.is_object()) {
-            query = step.payload.value("query", "");
             topK = step.payload.value("top_k", 5);
         }
-        if (query.empty()) {
-            query = step.description;
+
+        std::vector<RetrievalStepQuery::PriorStepView> prior_views;
+        prior_views.reserve(context.prior_steps.size());
+        for (const auto& prior : context.prior_steps) {
+            prior_views.push_back({prior.step_id, prior.step_type, prior.result});
         }
+        const RetrievalStepQuery::EffectiveQuery effective =
+            RetrievalStepQuery::resolveEffectiveQuery(step, prior_views);
+        const std::string query = effective.query;
+        const nlohmann::json queryMeta = RetrievalStepQuery::provenanceToJson(effective);
 
         if (query.empty()) {
             result.success = false;
             result.error_message = "Empty retrieval query";
+            result.data = queryMeta;
+            result.data["status"] = "error";
+            result.data["error_message"] = result.error_message;
             return result;
         }
 
+        auto mergeQueryMeta = [&](nlohmann::json& data) {
+            for (auto it = queryMeta.begin(); it != queryMeta.end(); ++it) {
+                data[it.key()] = it.value();
+            }
+        };
+
         // A4.0b — Single dispatch decision point: STRICT → e2StrictRetrieve(); else RAG below.
+        // Requirement-directed scoring does not alter STRICT; effective query still applies.
         if (context.e2_eval_config &&
             context.e2_eval_config->tier == E2EvalTier::STRICT) {
             if (!context.e2_strict_episode_log) {
@@ -1209,6 +1225,7 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
                                {"error_message", result.error_message},
                                {"data", {{"chunks", nlohmann::json::array()}}},
                                {"retrieved_chunk_count", 0}};
+                mergeQueryMeta(result.data);
                 return result;
             }
 
@@ -1223,6 +1240,7 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
                                {"error_message", result.error_message},
                                {"data", {{"chunks", nlohmann::json::array()}}},
                                {"retrieved_chunk_count", 0}};
+                mergeQueryMeta(result.data);
                 return result;
             }
 
@@ -1257,6 +1275,7 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
                                {"error_message", result.error_message},
                                {"data", {{"chunks", nlohmann::json::array()}}},
                                {"retrieved_chunk_count", 0}};
+                mergeQueryMeta(result.data);
                 return result;
             }
 
@@ -1267,6 +1286,7 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
                            {"data", {{"chunks", chunksJson}}},
                            {"retrieved_chunk_count",
                             static_cast<int>(strictResult.chunks.size())}};
+            mergeQueryMeta(result.data);
             return result;
         }
 
@@ -1280,7 +1300,7 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
         auto chunks = ragPipeline_->retrieveRelevant(
             query, {}, topK, "", planId, step.step_id,
             context.goal_embedding, context.current_embedding, context.trajectory_embedding,
-            &diagnostics, &retrievalScope, nullptr);
+            &diagnostics, &retrievalScope, nullptr, effective.suppress_directional);
         
         nlohmann::json chunksJson = nlohmann::json::array();
         for (const auto& chunk : chunks) {
@@ -1328,6 +1348,7 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
                            {"diagnostics", diagnosticsJson},
                            {"retrieved_chunk_count", static_cast<int>(chunks.size())}};
         }
+        mergeQueryMeta(result.data);
     } catch (const E2RuntimeHeuristicGuardViolation& e) {
         // B2 — sole semantic write site for run_block_reason (typed event → enum).
         result.success = false;

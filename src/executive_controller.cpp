@@ -40,6 +40,7 @@
 #include "../include/index_manager.h"
 #include "../include/rag.h"
 #include "../include/tools.h"
+#include "../include/retrieval_step_query.h"
 #include <chrono>
 #include <thread>
 #include <iostream>
@@ -245,6 +246,10 @@ int ExecutiveController::countActiveRetrievals_unlocked() const {
 
 bool ExecutiveController::isRetrievalPrefetchCandidate_unlocked(const PlanStep& step) const {
     if (step.type != StepType::RETRIEVAL || step.status != StepStatus::PENDING) {
+        return false;
+    }
+    // Query text may depend on a still-running LLM dependency.
+    if (RetrievalStepQuery::blocksRetrievalPrefetch(step)) {
         return false;
     }
     if (prefetch_cache_.count(step.step_id) > 0) {
@@ -1676,7 +1681,20 @@ void ExecutiveController::decide_transition() {
                     check_payload["tool_name"] = step.payload.value("tool", "unknown");
                 } else if (step.type == StepType::RETRIEVAL) {
                     action_type = "file_read";
-                    check_payload["file_path"] = step.payload.value("query", "");
+                    // Authorize against the effective runtime query (may come from
+                    // an explicitly listed successful LLM dependency).
+                    std::vector<RetrievalStepQuery::PriorStepView> prior_views;
+                    for (const auto& prior : current_plan_.steps) {
+                        if (prior.status != StepStatus::SUCCESS || prior.result.is_null()) {
+                            continue;
+                        }
+                        prior_views.push_back(
+                            {prior.step_id, static_cast<int>(prior.type), prior.result});
+                    }
+                    const auto effective =
+                        RetrievalStepQuery::resolveEffectiveQuery(step, prior_views);
+                    check_payload["file_path"] = effective.query;
+                    check_payload["effective_query"] = effective.query;
                 } else if (step.type == StepType::NODE) {
                     action_type = "node_execution";
                 }
@@ -1711,9 +1729,12 @@ void ExecutiveController::decide_transition() {
                     break;
                 }
 
-                nlohmann::json check_payload = step.payload;
+                // Prefetch only for static-query retrieval (query_from_depends_on
+                // already excluded). Still authorize on the effective query.
+                const auto effective =
+                    RetrievalStepQuery::resolveEffectiveQuery(step, {});
                 auto check_result = constraint_checker_.check_action(
-                    "file_read", {{"file_path", check_payload.value("query", "")}});
+                    "file_read", {{"file_path", effective.query}});
                 if (!check_result.allowed) {
                     continue;
                 }

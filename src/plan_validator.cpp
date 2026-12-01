@@ -8,6 +8,7 @@
 
 #include "../include/plan_validator.h"
 #include "../include/goal_text_utils.h"
+#include "../include/retrieval_step_query.h"
 #include "../include/json.hpp"
 #include <algorithm>
 #include <functional>
@@ -224,6 +225,10 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
                 return result;
             }
         }
+    }
+
+    if (!RetrievalStepQuery::validateRetrievalPayloadFields(plan, result.reason)) {
+        return result;
     }
 
     if (hasDuplicateStepIds(plan, result.reason)) {
