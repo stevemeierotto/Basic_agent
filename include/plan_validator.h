@@ -23,8 +23,9 @@ class PlanValidator {
 public:
     /**
      * Validate a plan for corpus Q&A execution.
-     * Only structural repair allowed: wire missing LLM depends_on to prior RETRIEVAL.
-     * Missing steps or wrong step types → invalid (caller should reject or fallback).
+     * Structural repair: empty LLM depends_on is wired to every preceding step.
+     * Rejects TOOL/NODE (when tools disallowed), duplicate ids, unknown deps, and cycles.
+     * Explicit depends_on lists are preserved. Missing steps or wrong types → invalid.
      */
     static PlanValidationResult validateAndRepair(Plan& plan, bool allow_tool_steps = false);
 

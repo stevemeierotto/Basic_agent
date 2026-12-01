@@ -122,10 +122,15 @@ bool isSchemaAssessmentReason(const std::string& reason) {
         || reason == "Plan contains no steps."
         || reason.rfind("Plan has no steps", 0) == 0
         || reason.rfind("TOOL steps", 0) == 0
+        || reason.rfind("NODE steps", 0) == 0
         || reason.rfind("Corpus Q&A", 0) == 0
         || reason.rfind("First executable step", 0) == 0
+        || reason.rfind("First RETRIEVAL step", 0) == 0
         || reason.rfind("Plan must contain", 0) == 0
-        || reason.rfind("RETRIEVAL step requires", 0) == 0;
+        || reason.rfind("RETRIEVAL step requires", 0) == 0
+        || reason.rfind("Duplicate step_id", 0) == 0
+        || reason.rfind("Unknown depends_on", 0) == 0
+        || reason.rfind("Dependency cycle", 0) == 0;
 }
 
 std::string capDiagnostic(const std::string& text) {
@@ -164,7 +169,8 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
     std::string retry = prompt + "\n\nERROR: " + validation_reason + ". ";
     switch (failure) {
         case PlannerFailureClass::Length:
-            retry += "Respond with JSON only. Step 1 MUST be RETRIEVAL, step 2 MUST be LLM with depends_on.\n";
+            retry += "Respond with JSON only. First step MUST be RETRIEVAL; further RETRIEVAL and LLM "
+                     "steps are allowed with depends_on on each LLM step. Do not emit TOOL or NODE steps.\n";
             retry += "Previous response omitted because it hit the completion token limit.";
             return retry;
         case PlannerFailureClass::Parse:
@@ -172,8 +178,8 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
             return retry;
         case PlannerFailureClass::Schema:
             retry += "A required field is missing or invalid. Return a new JSON plan with a nonempty "
-                     "description on every step, a nonempty retrieval query, and depends_on on the LLM step. "
-                     "Do not repeat the rejected plan.\n";
+                     "description on every step, a nonempty retrieval query, and depends_on on each LLM step. "
+                     "Do not emit TOOL or NODE steps. Do not repeat the rejected plan.\n";
             return retry;
         case PlannerFailureClass::Provider:
             retry += "The model provider failed. This is not a schema error. Return one complete JSON plan.\n";
@@ -184,7 +190,8 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
         case PlannerFailureClass::None:
             break;
     }
-    retry += "Respond with JSON only. Step 1 MUST be RETRIEVAL, step 2 MUST be LLM with depends_on.\n";
+    retry += "Respond with JSON only. First step MUST be RETRIEVAL; further RETRIEVAL and LLM steps "
+             "are allowed with depends_on on each LLM step. Do not emit TOOL or NODE steps.\n";
     return retry;
 }
 

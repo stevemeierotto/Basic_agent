@@ -10,6 +10,11 @@
 #include "../include/goal_text_utils.h"
 #include "../include/json.hpp"
 #include <algorithm>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace Thoth {
 
@@ -25,17 +30,95 @@ bool stepHasToolPayload(const PlanStep& step) {
     return step.payload.contains("tool") || step.payload.contains("tool_name");
 }
 
-void wireRetrievalLlmDependencies(Plan& plan, bool& repaired) {
-    std::string retrievalId;
-    for (auto& step : plan.steps) {
-        if (step.type == StepType::RETRIEVAL && retrievalId.empty()) {
-            retrievalId = step.step_id;
+/** Empty LLM depends_on → wait for every preceding step (preserves explicit lists). */
+void wirePrecedingLlmDependencies(Plan& plan, bool& repaired) {
+    for (std::size_t i = 0; i < plan.steps.size(); ++i) {
+        auto& step = plan.steps[i];
+        if (step.type != StepType::LLM || !step.depends_on.empty() || i == 0) {
+            continue;
         }
-        if (step.type == StepType::LLM && step.depends_on.empty() && !retrievalId.empty()) {
-            step.depends_on = {retrievalId};
-            repaired = true;
+        step.depends_on.clear();
+        step.depends_on.reserve(i);
+        for (std::size_t j = 0; j < i; ++j) {
+            step.depends_on.push_back(plan.steps[j].step_id);
+        }
+        repaired = true;
+    }
+}
+
+bool hasDuplicateStepIds(const Plan& plan, std::string& reason) {
+    std::unordered_set<std::string> seen;
+    for (const auto& step : plan.steps) {
+        if (step.step_id.empty()) {
+            continue;
+        }
+        if (!seen.insert(step.step_id).second) {
+            reason = "Duplicate step_id '" + step.step_id + "'";
+            return true;
         }
     }
+    return false;
+}
+
+bool hasUnknownDependencies(const Plan& plan, std::string& reason) {
+    std::unordered_set<std::string> ids;
+    for (const auto& step : plan.steps) {
+        if (!step.step_id.empty()) {
+            ids.insert(step.step_id);
+        }
+    }
+    for (const auto& step : plan.steps) {
+        for (const auto& dep : step.depends_on) {
+            if (ids.find(dep) == ids.end()) {
+                reason = "Unknown depends_on '" + dep + "' on step '" + step.step_id + "'";
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hasDependencyCycle(const Plan& plan, std::string& reason) {
+    std::unordered_map<std::string, std::vector<std::string>> adj;
+    adj.reserve(plan.steps.size());
+    for (const auto& step : plan.steps) {
+        adj[step.step_id] = step.depends_on;
+    }
+
+    enum class Color { White, Gray, Black };
+    std::unordered_map<std::string, Color> color;
+    for (const auto& step : plan.steps) {
+        color[step.step_id] = Color::White;
+    }
+
+    std::function<bool(const std::string&)> dfs = [&](const std::string& id) -> bool {
+        color[id] = Color::Gray;
+        const auto it = adj.find(id);
+        if (it != adj.end()) {
+            for (const auto& dep : it->second) {
+                const auto cit = color.find(dep);
+                if (cit == color.end()) {
+                    continue;
+                }
+                if (cit->second == Color::Gray) {
+                    reason = "Dependency cycle involving step '" + id + "'";
+                    return true;
+                }
+                if (cit->second == Color::White && dfs(dep)) {
+                    return true;
+                }
+            }
+        }
+        color[id] = Color::Black;
+        return false;
+    };
+
+    for (const auto& step : plan.steps) {
+        if (color[step.step_id] == Color::White && dfs(step.step_id)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -81,6 +164,10 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
                 result.reason = "TOOL steps are not allowed for corpus Q&A plans";
                 return result;
             }
+            if (step.type == StepType::NODE) {
+                result.reason = "NODE steps are not allowed for corpus Q&A plans";
+                return result;
+            }
         }
     }
 
@@ -112,6 +199,10 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
             result.reason = "First executable step must be RETRIEVAL";
             return result;
         }
+        if (firstNonTool != plan.steps.end() && !firstNonTool->depends_on.empty()) {
+            result.reason = "First RETRIEVAL step must have empty depends_on";
+            return result;
+        }
     }
 
     if (plan.steps.size() < 2) {
@@ -135,7 +226,17 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
         }
     }
 
-    wireRetrievalLlmDependencies(plan, result.depends_on_repaired);
+    if (hasDuplicateStepIds(plan, result.reason)) {
+        return result;
+    }
+    if (hasUnknownDependencies(plan, result.reason)) {
+        return result;
+    }
+    if (hasDependencyCycle(plan, result.reason)) {
+        return result;
+    }
+
+    wirePrecedingLlmDependencies(plan, result.depends_on_repaired);
 
     // Phase A: LLM/synthesis steps do not retry under the shared step deadline.
     for (auto& step : plan.steps) {

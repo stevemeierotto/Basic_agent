@@ -1,5 +1,14 @@
-Revise the plan for goal: {{goal}}
+Rules:
+- Revise the plan using ONLY RETRIEVAL and LLM steps.
+- Respond with JSON only (no markdown fences).
+- Minimum 2 steps. First step RETRIEVAL with empty depends_on; further RETRIEVAL and LLM steps allowed with depends_on on each LLM step.
+- Every RETRIEVAL needs a nonempty query. Optional top_k defaults to 5 when omitted; the example uses 5.
+- LLM steps are reasoning-capable (they may analyze, compare, or synthesize prior results). Do not prescribe a fixed reasoning method.
+- depends_on is the wait set for scheduling; LLM prompts include successful steps that have already finished.
+- Do not emit TOOL steps.
+- Do not emit NODE steps.
+Schema:
+{"plan":[{"step_id":"retrieve-context","step_type":"RETRIEVAL","description":"Retrieve relevant corpus context","payload":{"query":"...","top_k":5}},{"step_id":"synthesize","step_type":"LLM","description":"Reason over retrieved context","depends_on":["retrieve-context"],"payload":{}}]}
+Goal: {{goal}}
 Existing Plan: {{existing_plan}}
 Failed Step Result: {{failed_step_result}}
-Use the same schema as plan generation: RETRIEVAL first, then LLM. No TOOL steps.
-Respond with JSON plan ONLY.
