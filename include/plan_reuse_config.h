@@ -59,6 +59,23 @@ namespace Reflection {
     inline constexpr int kMaxReflections = 2;
 }
 
+/**
+ * @brief Goal-level wall-clock scheduling budget (ExecutiveController).
+ * Default off (0). When enabled, gates starting new work after the deadline.
+ * Does not cancel in-flight inference or retrieval (timeout Phase B).
+ */
+namespace GoalWallClockBudget {
+    /** Durable abort_reason when now - goal_started_at_ms >= budget. */
+    inline constexpr const char* kReasonExhausted =
+        "goal_wall_clock_budget_exhausted";
+    /**
+     * Durable abort_reason when the budget is enabled but goal_started_at_ms
+     * is missing (legacy resume without a metrics checkpoint).
+     */
+    inline constexpr const char* kReasonTimingUnavailable =
+        "goal_wall_clock_budget_timing_unavailable";
+}
+
 } // namespace Thoth
 
 #endif // THOTH_PLAN_REUSE_CONFIG_H

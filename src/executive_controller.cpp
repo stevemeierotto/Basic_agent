@@ -689,9 +689,25 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
         emit_event(EventType::PLAN_CREATED);
     }
 
+    nlohmann::json budget_abort_meta = nlohmann::json::object();
+    bool budget_aborted = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        start_admitted_loop_unlocked(admission, false, false);
+        // Gate dispatch after initial planning. Planning itself may already have
+        // consumed the budget; in-flight generateCall is not cancelled.
+        if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+            budget_aborted = true;
+            if (!abort_reason_.empty()) {
+                budget_abort_meta["reason"] = abort_reason_;
+            }
+            running_ = false;
+        } else {
+            start_admitted_loop_unlocked(admission, false, false);
+        }
+    }
+    if (budget_aborted) {
+        emit_event(EventType::PLAN_ABORTED, "", budget_abort_meta);
+        return "GOAL ABORTED: " + budget_abort_meta.value("reason", goal);
     }
     return "GOAL ACCEPTED: " + goal;
 }
@@ -725,21 +741,68 @@ void ExecutiveController::resume() {
     persist_current_plan_unlocked();
 }
 
-void ExecutiveController::abort() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (state_ != ControllerState::COMPLETED && state_ != ControllerState::FAILED && state_ != ControllerState::ABORTED) {
-        transition_to_unlocked(ControllerState::ABORTED);
-        current_plan_.status = PlanStatus::ABORTED;
-        clear_owned_active_sets_unlocked();
-        stop_requested_ = true;
-        current_plan_.updated_at_ms = nowMs();
-        emit_goal_cognitive_metrics_unlocked("aborted", final_trajectory_score_);
-        persist_current_plan_unlocked();
-        
-        // Releasing lock to emit event (prevents deadlocks)
-        lock.unlock();
-        emit_event(EventType::PLAN_ABORTED);
+bool ExecutiveController::begin_abort_unlocked(const std::string& reason) {
+    if (state_ == ControllerState::COMPLETED
+        || state_ == ControllerState::FAILED
+        || state_ == ControllerState::ABORTED) {
+        return false;
     }
+    abort_reason_ = reason;
+    transition_to_unlocked(ControllerState::ABORTED);
+    current_plan_.status = PlanStatus::ABORTED;
+    clear_owned_active_sets_unlocked();
+    stop_requested_ = true;
+    current_plan_.updated_at_ms = nowMs();
+    emit_goal_cognitive_metrics_unlocked("aborted", final_trajectory_score_);
+    persist_current_plan_unlocked();
+    return true;
+}
+
+void ExecutiveController::abort(const std::string& reason) {
+    nlohmann::json meta = nlohmann::json::object();
+    bool emit = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        emit = begin_abort_unlocked(reason);
+        if (emit && !abort_reason_.empty()) {
+            meta["reason"] = abort_reason_;
+        }
+    }
+    if (emit) {
+        emit_event(EventType::PLAN_ABORTED, "", meta);
+    }
+}
+
+std::int64_t ExecutiveController::goal_wall_clock_budget_ms_unlocked() const {
+    if (config_ && config_->goal_wall_clock_budget_ms > 0) {
+        return config_->goal_wall_clock_budget_ms;
+    }
+    return 0;
+}
+
+std::string ExecutiveController::goal_wall_clock_budget_block_reason_unlocked() const {
+    const std::int64_t budget_ms = goal_wall_clock_budget_ms_unlocked();
+    if (budget_ms <= 0) {
+        return {};
+    }
+    // Scheduling gate only. In-flight generateCall / retrieval futures are not
+    // cancelled here; they may overshoot until their own timeout or join
+    // (timeout Phase B — AGENTS.md).
+    if (goal_started_at_ms_ <= 0) {
+        return GoalWallClockBudget::kReasonTimingUnavailable;
+    }
+    if (nowMs() - goal_started_at_ms_ >= budget_ms) {
+        return GoalWallClockBudget::kReasonExhausted;
+    }
+    return {};
+}
+
+bool ExecutiveController::abort_if_goal_wall_clock_budget_blocked_unlocked() {
+    const std::string reason = goal_wall_clock_budget_block_reason_unlocked();
+    if (reason.empty()) {
+        return false;
+    }
+    return begin_abort_unlocked(reason);
 }
 
 bool ExecutiveController::is_running() const {
@@ -811,7 +874,18 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         restore_goal_metrics_unlocked();
         backfill_durable_episode_steps_unlocked(durable_episode_steps);
 
-        if (failClosed || current_plan_.status == PlanStatus::FAILED) {
+        nlohmann::json resume_budget_meta;
+        bool resume_budget_aborted = false;
+        if (!failClosed && !planStatusIsTerminal(current_plan_.status)
+            && abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+            resume_budget_aborted = true;
+            if (!abort_reason_.empty()) {
+                resume_budget_meta["reason"] = abort_reason_;
+            }
+            running_ = false;
+            startLoop = false;
+            continueReflection = false;
+        } else if (failClosed || current_plan_.status == PlanStatus::FAILED) {
             state_ = ControllerState::FAILED;
             running_ = false;
         } else if (current_plan_.status == PlanStatus::ABORTED) {
@@ -831,12 +905,23 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         }
         adopt_resumed_retrieval_sets_unlocked();
         persist_current_plan_unlocked();
-        finishHistoryTail = !failClosed &&
+        finishHistoryTail = !failClosed && !resume_budget_aborted &&
             planStatusIsTerminal(current_plan_.status) &&
             current_plan_.graph_reinforced;
+        if (resume_budget_aborted) {
+            failureMetadata = resume_budget_meta;
+        }
     }
 
     emit_embedding_failure_events(embedding_failures);
+
+    if (!failClosed && failureMetadata.is_object() && failureMetadata.contains("reason")
+        && (failureMetadata["reason"] == GoalWallClockBudget::kReasonExhausted
+            || failureMetadata["reason"]
+                   == GoalWallClockBudget::kReasonTimingUnavailable)) {
+        emit_event(EventType::PLAN_ABORTED, "", failureMetadata);
+        return;
+    }
 
     if (failClosed) {
         {
@@ -1371,6 +1456,8 @@ void ExecutiveController::decide_transition() {
     std::vector<std::pair<std::string, StepResult>> prefetched_completions;
     std::string plan_id_for_dispatch;
     StepExecutionContext execution_context;
+    nlohmann::json budget_abort_meta = nlohmann::json::object();
+    bool budget_aborted = false;
 
     {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -1396,11 +1483,18 @@ void ExecutiveController::decide_transition() {
 
         if (!any_unfinished && active_step_futures_.empty()) {
             if (current_plan_.reflection_pending) {
-                lock.unlock();
-                continue_pending_reflection(nullptr);
-                return;
-            }
-
+                // Continuation planning is new work under the same goal clock.
+                if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+                    budget_aborted = true;
+                    if (!abort_reason_.empty()) {
+                        budget_abort_meta["reason"] = abort_reason_;
+                    }
+                } else {
+                    lock.unlock();
+                    continue_pending_reflection(nullptr);
+                    return;
+                }
+            } else {
             float score = calculate_trajectory_score(all_successful);
             const bool timeout_failure = trajectoryHasTimeoutFailure(current_trajectory_);
             reflection_skip_reason_.clear();
@@ -1524,8 +1618,17 @@ void ExecutiveController::decide_transition() {
             }
             emit_event(goalSucceeded ? EventType::PLAN_COMPLETED : EventType::PLAN_FAILED);
             return;
+            } // else: not reflection_pending
         }
 
+        // Gate ready-step dispatch and retrieval prefetch. Does not cancel
+        // already-running step futures.
+        if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+            budget_aborted = true;
+            if (!abort_reason_.empty()) {
+                budget_abort_meta["reason"] = abort_reason_;
+            }
+        } else {
         // 2. Identify ready steps
         for (auto& step : current_plan_.steps) {
             if (step.status != StepStatus::PENDING) continue;
@@ -1633,6 +1736,12 @@ void ExecutiveController::decide_transition() {
         execution_context.task_id = mtcp_task_id_;
         execution_context.session_id = session_id_;
         execution_context.fixed_evidence_roots = fixed_evidence_roots_;
+        } // else: budget allows new step work
+    }
+
+    if (budget_aborted) {
+        emit_event(EventType::PLAN_ABORTED, "", budget_abort_meta);
+        return;
     }
 
     for (const auto& [step_id, cached] : prefetched_completions) {
@@ -1816,10 +1925,21 @@ void ExecutiveController::handle_step_completion(const Thoth::StepResult& result
         lock.lock();
         invalidatePrefetchForStep_unlocked(step.step_id);
         if (step.failure_policy.revise_plan_on_failure) {
+            if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+                nlohmann::json meta = nlohmann::json::object();
+                if (!abort_reason_.empty()) {
+                    meta["reason"] = abort_reason_;
+                }
+                lock.unlock();
+                emit_event(EventType::PLAN_ABORTED, "", meta);
+                return;
+            }
             transition_to_unlocked(ControllerState::REVISING_PLAN);
             current_plan_.updated_at_ms = nowMs();
             commit_completed_step_unlocked(episodeIndex);
-            
+
+            const GoalMetricsCheckpoint preserved_goal_metrics = current_plan_.goal_metrics;
+            const std::int64_t preserved_goal_started = goal_started_at_ms_;
             const std::string revision_task = mtcp_task_id_;
             const std::string revision_session = session_id_;
             const std::string revision_plan = current_plan_.plan_id;
@@ -1833,8 +1953,24 @@ void ExecutiveController::handle_step_completion(const Thoth::StepResult& result
             Plan revised = planner_->revise_plan(current_plan_, result.data);
             
             lock.lock();
+            if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+                nlohmann::json meta = nlohmann::json::object();
+                if (!abort_reason_.empty()) {
+                    meta["reason"] = abort_reason_;
+                }
+                lock.unlock();
+                emit_event(EventType::PLAN_ABORTED, "", meta);
+                return;
+            }
             revisions_count_++;
             current_plan_ = revised;
+            // Preserve the original goal clock across revision plan replacement.
+            if (preserved_goal_metrics.present) {
+                current_plan_.goal_metrics = preserved_goal_metrics;
+            }
+            if (preserved_goal_started > 0) {
+                goal_started_at_ms_ = preserved_goal_started;
+            }
             current_plan_.updated_at_ms = nowMs();
             persist_current_plan_unlocked();
             lock.unlock();
@@ -2541,77 +2677,91 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
     std::string reflectionTask;
     std::string continuation_reason;
     float score = 0.0f;
+    nlohmann::json budget_abort_meta = nlohmann::json::object();
+    bool budget_aborted = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current_plan_.reflection_pending || !current_plan_.graph_reinforced) {
             return;
         }
-        // Aging for continuation predecessors must not emit root-completed metrics
-        // (commit_history_aging skips terminal metrics while reflection_pending).
-        if (!current_plan_.history_aging_done && !commit_history_aging_unlocked()) {
-            return;
-        }
-        if (strategy_engine_) {
-            strategy_engine_->processTrajectories();
-        }
-        if (current_plan_.recorded_trajectory_score_present) {
-            score = current_plan_.recorded_trajectory_score;
+        if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+            budget_aborted = true;
+            if (!abort_reason_.empty()) {
+                budget_abort_meta["reason"] = abort_reason_;
+            }
         } else {
-            bool all_successful = !current_plan_.steps.empty();
-            for (const auto& step : current_plan_.steps) {
-                if (step.status != StepStatus::SUCCESS) {
-                    all_successful = false;
-                    break;
+            // Aging for continuation predecessors must not emit root-completed metrics
+            // (commit_history_aging skips terminal metrics while reflection_pending).
+            if (!current_plan_.history_aging_done && !commit_history_aging_unlocked()) {
+                return;
+            }
+            if (strategy_engine_) {
+                strategy_engine_->processTrajectories();
+            }
+            if (current_plan_.recorded_trajectory_score_present) {
+                score = current_plan_.recorded_trajectory_score;
+            } else {
+                bool all_successful = !current_plan_.steps.empty();
+                for (const auto& step : current_plan_.steps) {
+                    if (step.status != StepStatus::SUCCESS) {
+                        all_successful = false;
+                        break;
+                    }
+                }
+                score = calculate_trajectory_score(all_successful);
+            }
+            continuation_reason = current_plan_.continuation_reason;
+            if (continuation_reason.empty()) {
+                continuation_reason = Thoth::AssessmentContinuation::kReasonMechanical;
+                current_plan_.continuation_reason = continuation_reason;
+            }
+            const std::string root_goal = Thoth::AssessmentContinuation::rootGoalFromPlanGoal(
+                Thoth::cleanGoalForStorage(current_plan_.goal));
+            if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment) {
+                // Slice C: preserve original goal; deliver the durable authorizing brief
+                // persisted at latch. Do not reclassify — final-cycle budget would
+                // strip Stage 2 fields (RCV-01/B defect).
+                planner_goal = root_goal;
+                continuation_brief = current_plan_.continuation_brief;
+                if (!Thoth::AssessmentContinuation::authorizingAssessmentBriefComplete(
+                        continuation_brief)) {
+                    fail_continuation_cleanly_unlocked("continuation_brief_incomplete", score);
+                    continuation_brief.clear();
+                }
+            } else {
+                // Mechanical reflection: keep historical goal-suffix contract used by
+                // recovery tests and existing planners. Optional Slice C brief may
+                // also attach when the feature flag is on.
+                planner_goal = root_goal +
+                    " (Reflection: previous attempt had low success score " +
+                    std::to_string(score) + ")";
+                if (assessment_continuation_enabled_unlocked()) {
+                    continuation_brief = build_continuation_brief_unlocked(
+                        classify_assessment_continuation_unlocked());
                 }
             }
-            score = calculate_trajectory_score(all_successful);
-        }
-        continuation_reason = current_plan_.continuation_reason;
-        if (continuation_reason.empty()) {
-            continuation_reason = Thoth::AssessmentContinuation::kReasonMechanical;
-            current_plan_.continuation_reason = continuation_reason;
-        }
-        const std::string root_goal = Thoth::AssessmentContinuation::rootGoalFromPlanGoal(
-            Thoth::cleanGoalForStorage(current_plan_.goal));
-        if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment) {
-            // Slice C: preserve original goal; deliver the durable authorizing brief
-            // persisted at latch. Do not reclassify — final-cycle budget would
-            // strip Stage 2 fields (RCV-01/B defect).
-            planner_goal = root_goal;
-            continuation_brief = current_plan_.continuation_brief;
-            if (!Thoth::AssessmentContinuation::authorizingAssessmentBriefComplete(
-                    continuation_brief)) {
-                fail_continuation_cleanly_unlocked("continuation_brief_incomplete", score);
-                continuation_brief.clear();
+            // Bounded lineage from durable predecessor traj (+ earlier hops via links).
+            {
+                const std::string pred_traj =
+                    current_trajectory_.trajectory_id.empty()
+                        ? ("traj-" + current_plan_.plan_id)
+                        : current_trajectory_.trajectory_id;
+                if (memory_ && !pred_traj.empty()) {
+                    auto digest = Thoth::PredecessorLineage::buildDigest(
+                        pred_traj,
+                        Thoth::PredecessorLineage::loaderFromMemory(memory_.get()),
+                        Thoth::PredecessorLineage::kMaxLineageChars);
+                    predecessor_lineage = std::move(digest.text);
+                }
             }
-        } else {
-            // Mechanical reflection: keep historical goal-suffix contract used by
-            // recovery tests and existing planners. Optional Slice C brief may
-            // also attach when the feature flag is on.
-            planner_goal = root_goal +
-                " (Reflection: previous attempt had low success score " +
-                std::to_string(score) + ")";
-            if (assessment_continuation_enabled_unlocked()) {
-                continuation_brief = build_continuation_brief_unlocked(
-                    classify_assessment_continuation_unlocked());
-            }
+            plannerSessionId = session_id_;
+            reflectionTask = mtcp_task_id_;
         }
-        // Bounded lineage from durable predecessor traj (+ earlier hops via links).
-        {
-            const std::string pred_traj =
-                current_trajectory_.trajectory_id.empty()
-                    ? ("traj-" + current_plan_.plan_id)
-                    : current_trajectory_.trajectory_id;
-            if (memory_ && !pred_traj.empty()) {
-                auto digest = Thoth::PredecessorLineage::buildDigest(
-                    pred_traj,
-                    Thoth::PredecessorLineage::loaderFromMemory(memory_.get()),
-                    Thoth::PredecessorLineage::kMaxLineageChars);
-                predecessor_lineage = std::move(digest.text);
-            }
-        }
-        plannerSessionId = session_id_;
-        reflectionTask = mtcp_task_id_;
+    }
+
+    if (budget_aborted) {
+        emit_event(EventType::PLAN_ABORTED, "", budget_abort_meta);
+        return;
     }
 
     if (continuation_reason == Thoth::AssessmentContinuation::kReasonAssessment
@@ -2623,6 +2773,8 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
 
     bool failed_clean = false;
     bool handoff_persist_failed = false;
+    bool post_plan_budget_aborted = false;
+    nlohmann::json post_plan_budget_meta = nlohmann::json::object();
     if (!planner_) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -2653,13 +2805,19 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
             // Latch cleared elsewhere — do not create a duplicate successor.
             return;
         }
-        if (new_plan.status == PlanStatus::FAILED || new_plan.steps.empty()) {
+        if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+            post_plan_budget_aborted = true;
+            if (!abort_reason_.empty()) {
+                post_plan_budget_meta["reason"] = abort_reason_;
+            }
+        } else if (new_plan.status == PlanStatus::FAILED || new_plan.steps.empty()) {
             fail_continuation_cleanly_unlocked("successor_planning_failed", score);
             failed_clean = true;
         } else {
             // Keep predecessor latch intact until successor + retirement commit
             // atomically. Failure must not abandon an authorized continuation,
             // leave a durable duplicate successor, or burn reflection budget again.
+            sync_goal_metrics_checkpoint_unlocked();
             Plan successor = new_plan;
             successor.goal = planner_goal;
             successor.continuation_reason.clear();
@@ -2668,6 +2826,8 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
             successor.reflection_count = reflection_count_;
             successor.created_at_ms = nowMs();
             successor.updated_at_ms = successor.created_at_ms;
+            // Preserve the original goal start across atomic continuation handoff.
+            successor.goal_metrics = current_plan_.goal_metrics;
 
             const Plan previous = current_plan_;
             const std::string predecessorTrajectoryId =
@@ -2714,7 +2874,12 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
                 current_trajectory_ = std::move(successor_traj);
                 revisions_count_ = 0;
                 transition_to_unlocked(ControllerState::IDLE);
-                if (admission) {
+                if (abort_if_goal_wall_clock_budget_blocked_unlocked()) {
+                    post_plan_budget_aborted = true;
+                    if (!abort_reason_.empty()) {
+                        post_plan_budget_meta["reason"] = abort_reason_;
+                    }
+                } else if (admission) {
                     start_admitted_loop_unlocked(*admission, true, true);
                 } else if (!stop_requested_ && !loop_thread_) {
                     running_ = true;
@@ -2722,6 +2887,10 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
                 }
             }
         }
+    }
+    if (post_plan_budget_aborted) {
+        emit_event(EventType::PLAN_ABORTED, "", post_plan_budget_meta);
+        return;
     }
     if (failed_clean) {
         emit_event(EventType::PLAN_FAILED);
@@ -3835,6 +4004,7 @@ nlohmann::json ExecutiveController::store_plan_history(float success_score) {
 
 void ExecutiveController::reset_goal_metrics_unlocked() {
     goal_started_at_ms_ = nowMs();
+    abort_reason_.clear();
     planning_time_ms_ = 0;
     retrieval_time_ms_ = 0;
     llm_synthesis_time_ms_ = 0;
@@ -4030,6 +4200,7 @@ nlohmann::json ExecutiveController::goal_cognitive_metrics_payload_unlocked(
     record.max_reflections = max_reflections_;
     record.plan_reused = plan_reused_;
     record.reflection_skip_reason = reflection_skip_reason_;
+    record.abort_reason = abort_reason_;
     record.metrics_partial = metrics_checkpoint_gap_ || metrics_legacy_resume_;
     if (metrics_legacy_resume_) {
         record.metrics_partial_reason = "not_checkpointed";

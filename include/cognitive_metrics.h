@@ -51,6 +51,11 @@ struct GoalCognitiveMetricsRecord {
     int revisions_count = 0;
     int max_reflections = 0;
     bool plan_reused = false;
+    /**
+     * Set when outcome is aborted for a recorded reason (e.g. goal wall-clock
+     * budget). Empty for operator abort without a reason and for non-abort outcomes.
+     */
+    std::string abort_reason;
 
     std::int64_t total_tokens = 0;
     std::int64_t prompt_tokens = 0;

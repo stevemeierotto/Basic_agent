@@ -97,7 +97,12 @@ public:
     // Pause/resume/abort support
     void pause();
     void resume();
-    void abort();
+    /**
+     * Abort the active goal. Optional durable reason is recorded on PLAN_ABORTED
+     * metadata and cognitive metrics (e.g. goal wall-clock budget exhaustion).
+     * Does not cancel in-flight inference or retrieval workers.
+     */
+    void abort(const std::string& reason = "");
     bool is_running() const;
 
     // Resume from a persisted plan (loaded from SQLite or JSON)
@@ -299,6 +304,21 @@ protected:
     void restore_goal_metrics_unlocked();
     void record_step_metrics_unlocked(const PlanStep& step, const StepResult& result);
     void sync_planning_tokens_unlocked();
+    /** Configured budget ms, or 0 when disabled / no config. */
+    std::int64_t goal_wall_clock_budget_ms_unlocked() const;
+    /**
+     * Empty when new work may start. Otherwise a durable abort_reason:
+     * exhausted vs timing_unavailable. Does not cancel in-flight calls.
+     */
+    std::string goal_wall_clock_budget_block_reason_unlocked() const;
+    /**
+     * If the scheduling budget blocks new work, transition to ABORTED and
+     * record metrics. Returns true when this call aborted (caller emits
+     * PLAN_ABORTED after releasing mutex_).
+     */
+    bool abort_if_goal_wall_clock_budget_blocked_unlocked();
+    /** Shared ABORTED transition used by abort() and the budget gate. */
+    bool begin_abort_unlocked(const std::string& reason);
     nlohmann::json goal_cognitive_metrics_payload_unlocked(const std::string& outcome,
                                                            float trajectory_score);
     bool flush_cognitive_metrics_outbox_unlocked();
@@ -364,6 +384,7 @@ protected:
     bool reflection_handoff_ = false;
     int max_reflections_ = Reflection::kMaxReflections;
     std::string reflection_skip_reason_;
+    std::string abort_reason_;
     std::string session_id_;
     /** Set only for the fixed-evidence goal in this loop. Cleared when the loop exits. */
     std::vector<std::string> fixed_evidence_roots_;

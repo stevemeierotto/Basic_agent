@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <mutex>
@@ -63,6 +64,13 @@ public:
 
     /** Reflection replan cycles allowed per goal (0 = disabled). Env: THOTH_MAX_REFLECTIONS. */
     int max_reflections = 2;
+
+    /**
+     * Goal wall-clock scheduling budget in milliseconds (0 = disabled).
+     * Env: THOTH_GOAL_WALL_CLOCK_BUDGET_SECONDS (positive seconds → ms).
+     * Gates new work after deadline; does not cancel in-flight calls.
+     */
+    std::int64_t goal_wall_clock_budget_ms = 0;
 
     /** C7: cap retrieved context chars for LLM synthesis steps. */
     int synthesis_max_context_chars = 8192;

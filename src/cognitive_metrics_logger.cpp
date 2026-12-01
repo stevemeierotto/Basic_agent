@@ -208,6 +208,9 @@ nlohmann::json CognitiveMetricsLogger::toJson(const GoalCognitiveMetricsRecord& 
         {"reflection_skip_reason", record.reflection_skip_reason},
         {"plan_reused", record.plan_reused},
     };
+    if (!record.abort_reason.empty()) {
+        json["abort_reason"] = record.abort_reason;
+    }
     if (record.emit_goal_started) {
         json["goal_started_at_ms"] = record.goal_started_at_ms;
     }
