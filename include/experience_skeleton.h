@@ -229,6 +229,11 @@ inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedSkeletonExtracti
             "steps (type=step_id), included_evidence (source_step_id+content_sha256), "
             "or capture fields (type=capture_field, id=mechanical_completion|"
             "reflection_observed|evaluation).\n"
+            "Both type=step_id and source_step_id+content_sha256 refs are valid; neither "
+            "format is preferred over the other.\n"
+            "Included-evidence lines expose a citable ref JSON beside the resolved content.\n"
+            "The conclusions section is model-generated terminal step output, not retrieved "
+            "evidence.\n"
             "If nothing is grounded, return {\"reasoning_skeletons\":[]}.\n"
             "Respond with JSON ONLY:\n"
             "{\"reasoning_skeletons\":[{\"summary\":\"string\",\"structure\":{},"
@@ -246,9 +251,17 @@ inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedSkeletonExtracti
                  << cap["mechanical_completion"].dump() << "\n\n";
         }
         if (cap.contains("evaluation") && cap["evaluation"].is_object()) {
+            const auto& evaluation = cap["evaluation"];
             core << "[Prior Stage 2 evaluation — context only; do not rewrite]\n"
-                 << cap["evaluation"].value("outcome_quality", nlohmann::json{}) << "\n"
-                 << cap["evaluation"].value("learning_value", nlohmann::json{}) << "\n\n";
+                 << evaluation.value("outcome_quality", nlohmann::json{}) << "\n"
+                 << evaluation.value("learning_value", nlohmann::json{}) << "\n";
+            if (evaluation.contains("goal_satisfaction")) {
+                core << evaluation["goal_satisfaction"] << "\n";
+            }
+            if (evaluation.contains("goal_progress")) {
+                core << evaluation["goal_progress"] << "\n";
+            }
+            core << "\n";
         }
         if (cap.contains("reflection_observed")) {
             core << "[Reflection observed]\n" << cap["reflection_observed"].dump() << "\n\n";
@@ -273,7 +286,7 @@ inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedSkeletonExtracti
 
     if (trajectory_json.contains("steps") && trajectory_json["steps"].is_array()) {
         std::ostringstream conclusions;
-        conclusions << "[Conclusions / responses]\n";
+        conclusions << "[Model-generated conclusions / responses]\n";
         for (const auto& step : trajectory_json["steps"]) {
             if (!step.is_object() || !step.contains("result") || !step["result"].is_object()) {
                 continue;
@@ -306,7 +319,11 @@ inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedSkeletonExtracti
                     const auto content =
                         ExperienceCapture::resolveIncludedEvidenceContent(trajectory_json, ref);
                     if (!content) continue;
-                    if (!append("- " + *content + "\n")) break;
+                    // Atomic piece: citable ref + content stay together under budgeting.
+                    std::ostringstream piece;
+                    piece << "- ref=" << ref.dump() << "\n"
+                          << "  content=" << *content << "\n";
+                    if (!append(piece.str())) break;
                 }
             }
         }
