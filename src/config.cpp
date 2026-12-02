@@ -73,6 +73,11 @@ Config::Config()
             (std::string(sliceC) == "1" || std::string(sliceC) == "true"
              || std::string(sliceC) == "TRUE" || std::string(sliceC) == "on");
     }
+    if (const char* midEp = std::getenv("THOTH_MID_EPISODE_REASONING_CHECKPOINT")) {
+        enable_mid_episode_reasoning_checkpoint =
+            (std::string(midEp) == "1" || std::string(midEp) == "true"
+             || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
+    }
     applyEnvironmentOverrides();
 }
 
@@ -101,6 +106,11 @@ void Config::applyEnvironmentOverrides() {
         enable_assessment_guided_continuation =
             (std::string(sliceC) == "1" || std::string(sliceC) == "true"
              || std::string(sliceC) == "TRUE" || std::string(sliceC) == "on");
+    }
+    if (const char* midEp = std::getenv("THOTH_MID_EPISODE_REASONING_CHECKPOINT")) {
+        enable_mid_episode_reasoning_checkpoint =
+            (std::string(midEp) == "1" || std::string(midEp) == "true"
+             || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
     }
 }
 
@@ -166,6 +176,23 @@ bool Config::loadFromJson(const std::string& path) {
     }
     if (j.contains("enable_assessment_guided_continuation")) {
         enable_assessment_guided_continuation = j["enable_assessment_guided_continuation"];
+    }
+    if (j.contains("enable_mid_episode_reasoning_checkpoint")) {
+        enable_mid_episode_reasoning_checkpoint = j["enable_mid_episode_reasoning_checkpoint"];
+    }
+    if (j.contains("max_mid_episode_assessment_attempts")
+        && j["max_mid_episode_assessment_attempts"].is_number_integer()) {
+        const int value = j["max_mid_episode_assessment_attempts"].get<int>();
+        if (value >= 0) {
+            max_mid_episode_assessment_attempts = value;
+        }
+    }
+    if (j.contains("mid_episode_assessment_delivery_chars")
+        && j["mid_episode_assessment_delivery_chars"].is_number_integer()) {
+        const int value = j["mid_episode_assessment_delivery_chars"].get<int>();
+        if (value > 0) {
+            mid_episode_assessment_delivery_chars = value;
+        }
     }
     if (j.contains("enable_episodic_evaluation_publication")) {
         enable_episodic_evaluation_publication = j["enable_episodic_evaluation_publication"];
@@ -237,6 +264,9 @@ bool Config::saveToJson(const std::string& path) const {
     j["enable_retrieval_prefetch"] = enable_retrieval_prefetch;
     j["goal_wall_clock_budget_ms"] = goal_wall_clock_budget_ms;
     j["enable_assessment_guided_continuation"] = enable_assessment_guided_continuation;
+    j["enable_mid_episode_reasoning_checkpoint"] = enable_mid_episode_reasoning_checkpoint;
+    j["max_mid_episode_assessment_attempts"] = max_mid_episode_assessment_attempts;
+    j["mid_episode_assessment_delivery_chars"] = mid_episode_assessment_delivery_chars;
     j["enable_episodic_evaluation_publication"] = enable_episodic_evaluation_publication;
     j["enable_episodic_pipeline_telemetry"] = enable_episodic_pipeline_telemetry;
     j["enable_episode_replay_subscriber"] = enable_episode_replay_subscriber;

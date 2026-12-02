@@ -827,6 +827,29 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
             ? (remainingAfterBase - intermediateText.size())
             : 0;
 
+    // Option A: truncatable in-episode checkpoint after intermediates, before lineage.
+    // Full accepted assessment stays on trajectory; context.in_episode_progress_brief
+    // is already delivery-bounded by the executive.
+    std::string checkpointText;
+    const std::string& checkpointSource = context.in_episode_progress_brief;
+    if (!checkpointSource.empty() && remainingAfterIntermediate > 0) {
+        if (checkpointSource.size() <= remainingAfterIntermediate) {
+            checkpointText = checkpointSource;
+        } else {
+            checkpointText =
+                Thoth::capInjectionText(checkpointSource, remainingAfterIntermediate);
+        }
+        if (!checkpointText.empty() && checkpointText.back() != '\n') {
+            if (checkpointText.size() < remainingAfterIntermediate) {
+                checkpointText.push_back('\n');
+            }
+        }
+    }
+    const std::size_t remainingAfterCheckpoint =
+        (remainingAfterIntermediate > checkpointText.size())
+            ? (remainingAfterIntermediate - checkpointText.size())
+            : 0;
+
     // Lineage delivery uses the same none|full|partial|omitted vocabulary as
     // intermediate conclusions (source_chars / delivered_chars / truncated).
     std::string lineageText;
@@ -841,14 +864,14 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         lineageProv["synthesis_delivery"] = "none";
         lineageProv["delivered_chars"] = 0;
         lineageProv["truncated"] = false;
-    } else if (remainingAfterIntermediate == 0) {
+    } else if (remainingAfterCheckpoint == 0) {
         lineageProv["delivery"] = "omitted";
         lineageProv["synthesis_delivery"] = "omitted";
         lineageProv["delivered_chars"] = 0;
         lineageProv["truncated"] = false;
     } else {
         const std::size_t lineageCap = std::min(
-            remainingAfterIntermediate, Thoth::PredecessorLineage::kMaxLineageChars);
+            remainingAfterCheckpoint, Thoth::PredecessorLineage::kMaxLineageChars);
         if (lineageSource.size() <= lineageCap) {
             lineageText = lineageSource;
             if (!lineageText.empty() && lineageText.back() != '\n') {
@@ -888,8 +911,8 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
         audit.skip_reason = "flag_off";
     } else {
         const std::size_t remaining =
-            (remainingAfterIntermediate > lineageText.size())
-                ? (remainingAfterIntermediate - lineageText.size())
+            (remainingAfterCheckpoint > lineageText.size())
+                ? (remainingAfterCheckpoint - lineageText.size())
                 : 0;
         experienceText = buildSynthesisExperienceSection(
             mode, goal, context, memory, rag, remaining, audit);
@@ -904,7 +927,7 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     }
 
     std::ostringstream prompt;
-    prompt << goalText << retrievedText << intermediateText << lineageText
+    prompt << goalText << retrievedText << intermediateText << checkpointText << lineageText
            << experienceText << taskFooterText;
     return prompt.str();
 }

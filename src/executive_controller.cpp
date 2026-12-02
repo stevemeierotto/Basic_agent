@@ -33,6 +33,7 @@
 #include "../include/config.h"
 #include "../include/reflection_utils.h"
 #include "../include/assessment_continuation.h"
+#include "../include/mid_episode_assessment.h"
 #include "../include/predecessor_lineage.h"
 #include "../include/llm_timeout_policy.h"
 #include "../include/graph_refiner.h"
@@ -1752,6 +1753,7 @@ void ExecutiveController::decide_transition() {
         plan_id_for_dispatch = current_plan_.plan_id;
         execution_context = buildStepExecutionContext(current_plan_, memory_.get());
         attachEmbeddingSnapshot_unlocked(execution_context);
+        attach_mid_episode_progress_brief_unlocked(execution_context);
         execution_context.e2_strict_episode_log = e2_strict_episode_log_;
         execution_context.e2_eval_config = e2_eval_config_;
         execution_context.task_id = mtcp_task_id_;
@@ -1878,6 +1880,9 @@ void ExecutiveController::handle_step_completion(const Thoth::StepResult& result
 
         update_trajectory_embedding_unlocked();
         const bool committed = commit_completed_step_unlocked(episodeIndex);
+        if (committed && step.type == StepType::LLM) {
+            maybe_run_mid_episode_reasoning_checkpoint(lock, step);
+        }
         PendingCm1Evidence pending = collectCm1Evidence(current_plan_, step);
         pending.task_id = mtcp_task_id_;
         pending.session_id = session_id_;
@@ -2030,6 +2035,7 @@ nlohmann::json ExecutiveController::dispatch_step(PlanStep& step) {
     const StepExecutionContext context = [&]() {
         StepExecutionContext ctx = buildStepExecutionContext(current_plan_, memory_.get());
         attachEmbeddingSnapshot_unlocked(ctx);
+        attach_mid_episode_progress_brief_unlocked(ctx);
         ctx.e2_strict_episode_log = e2_strict_episode_log_;
         ctx.e2_eval_config = e2_eval_config_;
         ctx.task_id = mtcp_task_id_;
@@ -2502,6 +2508,160 @@ bool ExecutiveController::commit_history_aging_unlocked() {
         current_plan_.working_revisions_count = durable.working_revisions_count;
     }
     return true;
+}
+
+void ExecutiveController::attach_mid_episode_progress_brief_unlocked(
+    StepExecutionContext& ctx) const {
+    if (!current_trajectory_.capture_present || !current_trajectory_.capture.is_object()) {
+        return;
+    }
+    const std::string full =
+        Thoth::MidEpisodeAssessment::latestAcceptedBriefText(current_trajectory_.capture);
+    if (full.empty()) return;
+    std::size_t delivery_cap = Thoth::MidEpisodeAssessment::kDefaultDeliveryBriefChars;
+    if (config_ && config_->mid_episode_assessment_delivery_chars > 0) {
+        delivery_cap = static_cast<std::size_t>(config_->mid_episode_assessment_delivery_chars);
+    }
+    ctx.in_episode_progress_brief =
+        Thoth::MidEpisodeAssessment::truncateForDelivery(full, delivery_cap);
+}
+
+void ExecutiveController::maybe_run_mid_episode_reasoning_checkpoint(
+    std::unique_lock<std::mutex>& lock,
+    const PlanStep& completed_llm_step) {
+    if (!lock.owns_lock()) return;
+    if (!config_ || !config_->enable_mid_episode_reasoning_checkpoint) return;
+    if (!llm_interface_) return;
+    if (!fixed_evidence_roots_.empty()) return;
+    if (stop_requested_.load()) return;
+    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
+        || state_ == ControllerState::COMPLETED) {
+        return;
+    }
+    if (!goal_wall_clock_budget_block_reason_unlocked().empty()) return;
+
+    bool has_pending_llm_consumer = false;
+    for (const auto& s : current_plan_.steps) {
+        if (s.step_id == completed_llm_step.step_id) continue;
+        if (s.type == StepType::LLM && s.status == StepStatus::PENDING) {
+            has_pending_llm_consumer = true;
+            break;
+        }
+    }
+    if (!has_pending_llm_consumer) return;
+
+    if (!current_trajectory_.capture_present || !current_trajectory_.capture.is_object()) {
+        current_trajectory_.capture = nlohmann::json::object();
+        current_trajectory_.capture_present = true;
+    }
+    if (Thoth::MidEpisodeAssessment::hasAcceptedForStep(current_trajectory_.capture,
+                                                        completed_llm_step.step_id)) {
+        return;
+    }
+
+    const int max_attempts = config_->max_mid_episode_assessment_attempts;
+    int attempt_index = 0;
+    if (!Thoth::MidEpisodeAssessment::beginAttempt(
+            current_trajectory_.capture, max_attempts, &attempt_index)) {
+        return;
+    }
+    // Persist attempt reservation immediately so failures/recovery count toward the bound.
+    (void)persist_current_plan_unlocked();
+
+    auto [clean_goal, _] = splitPlanReuseInjection(current_plan_.goal);
+    const std::string traj_id = current_trajectory_.trajectory_id.empty()
+        ? ("traj-" + current_plan_.plan_id)
+        : current_trajectory_.trajectory_id;
+    Thoth::MidEpisodeAssessment::TipIdentity tip;
+    tip.plan_id = current_plan_.plan_id;
+    tip.trajectory_id = traj_id;
+    tip.after_step_id = completed_llm_step.step_id;
+    tip.tip_step_count = static_cast<int>(current_trajectory_.steps.size());
+    tip.controller_state = static_cast<int>(state_);
+
+    nlohmann::json traj_json = current_trajectory_.to_json();
+    const std::string body =
+        Thoth::MidEpisodeAssessment::buildCompactTrajectoryBody(traj_json);
+    const std::string prompt =
+        Thoth::MidEpisodeAssessment::buildCheckpointPrompt(clean_goal, body);
+    const std::string evidence_key = Thoth::MidEpisodeAssessment::makeEvidenceKey(
+        traj_id, completed_llm_step.step_id, attempt_index);
+
+    const std::string call_plan = current_plan_.plan_id;
+    const std::string call_session = session_id_;
+    const std::string call_task = mtcp_task_id_;
+    LLMInterface* llm = llm_interface_;
+
+    lock.unlock();
+    Thoth::GenerationOutcome generated;
+    try {
+        Thoth::GenerationCallContext call;
+        call.plan_id = call_plan;
+        call.session_id = call_session;
+        call.task_id = call_task;
+        call.call_type = "mid_episode_assess";
+        Thoth::GenerationCallScope scope(call);
+        generated = llm->generateCall(prompt, -1, {}, call);
+    } catch (...) {
+        generated.ok = false;
+        generated.error = "mid_episode_assess_exception";
+    }
+    lock.lock();
+
+    if (stop_requested_.load()) return;
+    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
+        || state_ == ControllerState::COMPLETED) {
+        return;
+    }
+
+    Thoth::MidEpisodeAssessment::TipIdentity actual;
+    actual.plan_id = current_plan_.plan_id;
+    actual.trajectory_id = current_trajectory_.trajectory_id.empty()
+        ? ("traj-" + current_plan_.plan_id)
+        : current_trajectory_.trajectory_id;
+    actual.after_step_id = completed_llm_step.step_id;
+    actual.tip_step_count = static_cast<int>(current_trajectory_.steps.size());
+    actual.controller_state = static_cast<int>(state_);
+    std::string stale_reason;
+    if (!Thoth::MidEpisodeAssessment::tipIdentityMatches(tip, actual, &stale_reason)) {
+        return;
+    }
+    const PlanStep* tip_step = findStepById_unlocked(completed_llm_step.step_id);
+    if (!tip_step || tip_step->status != StepStatus::SUCCESS) {
+        return;
+    }
+    if (Thoth::MidEpisodeAssessment::recordsContainEvidenceKey(current_trajectory_.capture,
+                                                               evidence_key)) {
+        return;
+    }
+
+    if (!generated.ok) {
+        (void)persist_current_plan_unlocked();
+        return;
+    }
+    const auto parsed = Thoth::MidEpisodeAssessment::parseModelResponse(generated.text);
+    if (!parsed.ok) {
+        (void)persist_current_plan_unlocked();
+        return;
+    }
+
+    if (!current_trajectory_.capture_present || !current_trajectory_.capture.is_object()) {
+        current_trajectory_.capture = nlohmann::json::object();
+        current_trajectory_.capture_present = true;
+    }
+    auto record = Thoth::MidEpisodeAssessment::makeAcceptedRecord(
+        evidence_key,
+        nowMs(),
+        completed_llm_step.step_id,
+        tip.plan_id,
+        tip.trajectory_id,
+        tip.tip_step_count,
+        clean_goal,
+        parsed);
+    Thoth::MidEpisodeAssessment::appendAcceptedRecord(current_trajectory_.capture,
+                                                      std::move(record));
+    current_trajectory_.capture_present = true;
+    (void)persist_current_plan_unlocked();
 }
 
 bool ExecutiveController::assessment_continuation_enabled_unlocked() const {

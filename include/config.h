@@ -87,6 +87,20 @@ public:
      */
     bool enable_assessment_guided_continuation = false;
 
+    /**
+     * Option A: mid-episode reasoning checkpoint after successful LLM steps
+     * (default OFF). Env: THOTH_MID_EPISODE_REASONING_CHECKPOINT=1.
+     * Observational context only — does not revise plans or latch Slice C.
+     */
+    bool enable_mid_episode_reasoning_checkpoint = false;
+    /**
+     * Bound on attempted mid-episode assessment generateCall invocations
+     * (including parse/provider failures), per active trajectory.
+     */
+    int max_mid_episode_assessment_attempts = 2;
+    /** Truncation for synthesis delivery only; full brief retained on traj. */
+    int mid_episode_assessment_delivery_chars = 768;
+
     /** E2-C2: publish EpisodeCompleted to event channel (default OFF). */
     bool enable_episodic_evaluation_publication = false;
 

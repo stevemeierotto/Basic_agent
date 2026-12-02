@@ -182,6 +182,7 @@ protected:
     friend struct ExecutiveControllerP0TestAccess;
     friend struct ExecutiveControllerSliceBTestAccess;
     friend struct ExecutiveControllerSliceCTestAccess;
+    friend struct ExecutiveControllerMidEpisodeTestAccess;
     std::string state_to_name(ControllerState state) const;
     void transition_to_unlocked(ControllerState new_state);
 
@@ -317,6 +318,15 @@ protected:
      * PLAN_ABORTED after releasing mutex_).
      */
     bool abort_if_goal_wall_clock_budget_blocked_unlocked();
+    /**
+     * Option A: after a successful LLM commit, optionally run one provisional
+     * reasoning checkpoint (generateCall outside the mutex). Does not revise
+     * plans, latch Slice C, or write Stage 2 evaluation.
+     * Caller holds mutex_ via lock on entry and exit; may unlock around generateCall.
+     */
+    void maybe_run_mid_episode_reasoning_checkpoint(std::unique_lock<std::mutex>& lock,
+                                                    const PlanStep& completed_llm_step);
+    void attach_mid_episode_progress_brief_unlocked(StepExecutionContext& ctx) const;
     /** Shared ABORTED transition used by abort() and the budget gate. */
     bool begin_abort_unlocked(const std::string& reason);
     nlohmann::json goal_cognitive_metrics_payload_unlocked(const std::string& outcome,

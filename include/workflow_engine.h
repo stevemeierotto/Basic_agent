@@ -66,6 +66,12 @@ struct StepExecutionContext {
      */
     std::string predecessor_lineage;
     nlohmann::json predecessor_lineage_provenance = nlohmann::json::object();
+    /**
+     * Option A: delivery-truncated mid-episode reasoning checkpoint brief.
+     * Full accepted assessment remains on trajectory capture; this string is
+     * truncatable synthesis context only (not protected Continuation core).
+     */
+    std::string in_episode_progress_brief;
     /** C7 Phase 3: snapshot G/C/T at dispatch — safe for parallel RETRIEVAL. */
     std::vector<float> goal_embedding;
     std::vector<float> current_embedding;
