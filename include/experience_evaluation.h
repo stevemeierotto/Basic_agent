@@ -21,6 +21,14 @@
  * tool. Progress fields are read only from the top-level infer JSON object;
  * misplaced nested copies must not become affirmative continuation signals.
  *
+ * Observe-only: after a successful autonomous infer merge, nonempty
+ * unresolved_reason may be projected into capture.information_requirements
+ * (see information_requirement.h). That envelope records post-attempt Stage 2
+ * assessment only — not spontaneous in-episode recognition. No lifecycle
+ * transitions beyond provisional; no invented justification / decisions /
+ * epistemic_class. Projection does not change continuation, retrieval, or
+ * EGAR promotion.
+ *
  * Deferred: active answer-time / goal-confidence estimator (CM1 remains
  * estimator_status=none_active). No CM2. Surprise learning from prior
  * confidence awaits a durable prior signal.
@@ -33,6 +41,7 @@
 #include "cm1_telemetry.h"
 #include "config.h"
 #include "experience_capture.h"
+#include "information_requirement.h"
 #include "json.hpp"
 #include "trajectory.h"
 
@@ -718,16 +727,22 @@ inline bool applyAutonomousInferResult(nlohmann::json& capture,
     nlohmann::json refs = nlohmann::json::array();
     if (truncated) refs.push_back({{"type", "flag"}, {"id", "eval_context_truncated"}});
     if (core_exceeds_budget) refs.push_back({{"type", "flag"}, {"id", "eval_core_exceeds_budget"}});
-    return mergeEvaluationUpdate(capture,
-                                 "autonomous_infer",
-                                 evidence_key,
-                                 "experience_eval",
-                                 outcome,
-                                 learning,
-                                 refs,
-                                 at_ms,
-                                 goal,
-                                 progress);
+    const bool merged = mergeEvaluationUpdate(capture,
+                                              "autonomous_infer",
+                                              evidence_key,
+                                              "experience_eval",
+                                              outcome,
+                                              learning,
+                                              refs,
+                                              at_ms,
+                                              goal,
+                                              progress);
+    // Observe-only post-attempt projection; never invents fields; provisional only.
+    if (merged) {
+        (void)Thoth::InformationRequirement::mergeProjectedFromStage2(
+            capture, trajectory_id, at_ms);
+    }
+    return merged;
 }
 
 inline void recordAutonomousInferFailed(nlohmann::json& capture,
