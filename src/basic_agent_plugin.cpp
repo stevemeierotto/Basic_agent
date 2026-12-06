@@ -141,6 +141,9 @@ BasicAgentPlugin::BasicAgentPlugin()
     // Set model based on config if available
     llm.setConfig(&config);
     ToolRegistry::instance().setConfig(&config);
+    if (auto llm_planner = std::dynamic_pointer_cast<LLMPlanner>(planner)) {
+        llm_planner->setConfig(&config);
+    }
     syncPlannerPromptConfig();
     cmdProcessor.syncPromptConfig();
     memory.configureConsolidation(&llm, rag.engine.get());

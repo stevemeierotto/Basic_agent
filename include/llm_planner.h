@@ -14,8 +14,11 @@
 #include "llm_interface.h"
 #include "prompt_factory.h"
 #include "generation_call.h"
+#include "plan_validator.h"
 
 #include <optional>
+
+class Config;
 
 namespace Thoth {
 
@@ -34,6 +37,11 @@ enum class PlannerFailureClass {
 };
 
 const char* plannerFailureClassLabel(PlannerFailureClass failure);
+
+GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
+                                            const std::string& plan_id,
+                                            const std::string& prompt_goal,
+                                            ToolPlanPolicy policy = ToolPlanPolicy::None);
 
 GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
                                             const std::string& plan_id,
@@ -72,6 +80,9 @@ public:
                         LLMInterface* llm);
     ~LLMPlanner() override = default;
 
+    /** Runtime config for Stage 2 evaluate-only plan policy (optional). */
+    void setConfig(Config* cfg) { config_ = cfg; }
+
     Plan create_plan(const std::string& goal) override;
     Plan create_plan(const std::string& goal,
                      const std::string& continuation_core_context) override;
@@ -90,6 +101,9 @@ private:
     std::shared_ptr<RAGPipeline> rag_;
     std::shared_ptr<PromptFactory> prompt_factory_;
     LLMInterface* llm_;
+    Config* config_ = nullptr;
+
+    Thoth::ToolPlanPolicy activeToolPlanPolicy() const;
     
     std::string generate_uuid();
     void save_plan(const Plan& plan);

@@ -19,15 +19,28 @@ struct PlanValidationResult {
     std::string reason;
 };
 
+/** Goal-plan tool authorization. Never grants unrestricted external tools. */
+enum class ToolPlanPolicy {
+    None = 0,          /**< Reject all TOOL/NODE (production default). */
+    EvaluateOnly = 1,  /**< Allow TOOL iff payload tool name is exactly evaluate. */
+};
+
 class PlanValidator {
 public:
     /**
      * Validate a plan for corpus Q&A execution.
      * Structural repair: empty LLM depends_on is wired to every preceding step.
-     * Rejects TOOL/NODE (when tools disallowed), duplicate ids, unknown deps, and cycles.
+     * Rejects TOOL/NODE under None; EvaluateOnly allows evaluate only.
      * Explicit depends_on lists are preserved. Missing steps or wrong types → invalid.
      */
-    static PlanValidationResult validateAndRepair(Plan& plan, bool allow_tool_steps = false);
+    static PlanValidationResult validateAndRepair(Plan& plan,
+                                                  ToolPlanPolicy policy = ToolPlanPolicy::None);
+
+    /**
+     * Compatibility wrapper. false → None; true → EvaluateOnly
+     * (unrestricted tool allowance is intentionally not available).
+     */
+    static PlanValidationResult validateAndRepair(Plan& plan, bool allow_tool_steps);
 
     /** Canonical RETRIEVAL → LLM fallback — constructed in C++, no LLM call. */
     static Plan createFallbackPlan(const std::string& plan_id, const std::string& goal);

@@ -1090,6 +1090,22 @@ std::string CommandProcessor::processToolCall(const std::string& response, Decis
                 std::string toolName = toolCall["name"].get<std::string>();
                 nlohmann::json toolInput = toolCall["input"];
 
+                // Stage 2: evaluate is goal-plan-only — never via chat (even if hallucinated).
+                if (toolName == "evaluate") {
+                    traceLogger.addStage(
+                        trace,
+                        "tool_execution",
+                        false,
+                        "Tool BLOCKED: evaluate is not available for chat",
+                        {{"tool", toolName}});
+                    return nlohmann::json({
+                        {"status", "error"},
+                        {"error_message",
+                         "evaluate is not available for chat tool calls"},
+                        {"tool", toolName},
+                    }).dump();
+                }
+
                 // NEW: Global Constraint Check (Standard Chat Loop)
                 nlohmann::json checkPayload = toolInput;
                 checkPayload["tool_name"] = toolName;

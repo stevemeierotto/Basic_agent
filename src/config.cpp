@@ -36,6 +36,7 @@ Config::Config()
       allow_shell_exec(false),
       allow_web(true),
       allow_file_io(true),
+      allow_evaluate_tool_in_plans(false),
       wq(0.4f),
       wd(0.4f),
       wt(-0.05f),
@@ -78,6 +79,11 @@ Config::Config()
             (std::string(midEp) == "1" || std::string(midEp) == "true"
              || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
     }
+    if (const char* evalPlans = std::getenv("THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS")) {
+        allow_evaluate_tool_in_plans =
+            (std::string(evalPlans) == "1" || std::string(evalPlans) == "true"
+             || std::string(evalPlans) == "TRUE" || std::string(evalPlans) == "on");
+    }
     applyEnvironmentOverrides();
 }
 
@@ -111,6 +117,11 @@ void Config::applyEnvironmentOverrides() {
         enable_mid_episode_reasoning_checkpoint =
             (std::string(midEp) == "1" || std::string(midEp) == "true"
              || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
+    }
+    if (const char* evalPlans = std::getenv("THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS")) {
+        allow_evaluate_tool_in_plans =
+            (std::string(evalPlans) == "1" || std::string(evalPlans) == "true"
+             || std::string(evalPlans) == "TRUE" || std::string(evalPlans) == "on");
     }
 }
 
@@ -150,6 +161,9 @@ bool Config::loadFromJson(const std::string& path) {
     if (j.contains("allow_shell_exec")) allow_shell_exec = j["allow_shell_exec"];
     if (j.contains("allow_web")) allow_web = j["allow_web"];
     if (j.contains("allow_file_io")) allow_file_io = j["allow_file_io"];
+    if (j.contains("allow_evaluate_tool_in_plans")) {
+        allow_evaluate_tool_in_plans = j["allow_evaluate_tool_in_plans"];
+    }
     if (j.contains("similarity_metric") && j["similarity_metric"].is_string()) {
         similarity_metric = j["similarity_metric"];
     }
@@ -258,6 +272,7 @@ bool Config::saveToJson(const std::string& path) const {
     j["allow_shell_exec"] = allow_shell_exec;
     j["allow_web"] = allow_web;
     j["allow_file_io"] = allow_file_io;
+    j["allow_evaluate_tool_in_plans"] = allow_evaluate_tool_in_plans;
     j["synthesis_max_context_chars"] = synthesis_max_context_chars;
     j["synthesis_num_predict"] = synthesis_num_predict;
     j["max_parallel_retrieval"] = max_parallel_retrieval;
@@ -350,6 +365,9 @@ std::string Config::get(const std::string& key) const {
     if (key == "allow_shell_exec") return allow_shell_exec ? "true" : "false";
     if (key == "allow_web") return allow_web ? "true" : "false";
     if (key == "allow_file_io") return allow_file_io ? "true" : "false";
+    if (key == "allow_evaluate_tool_in_plans") {
+        return allow_evaluate_tool_in_plans ? "true" : "false";
+    }
     if (key == "wq") return std::to_string(wq);
     if (key == "wd") return std::to_string(wd);
     if (key == "wt") return std::to_string(wt);
@@ -385,6 +403,9 @@ bool Config::set(const std::string& key, const std::string& value) {
         else if (key == "allow_shell_exec") allow_shell_exec = (value == "true");
         else if (key == "allow_web") allow_web = (value == "true");
         else if (key == "allow_file_io") allow_file_io = (value == "true");
+        else if (key == "allow_evaluate_tool_in_plans") {
+            allow_evaluate_tool_in_plans = (value == "true");
+        }
         else if (key == "wq") wq = std::stof(value);
         else if (key == "wd") wd = std::stof(value);
         else if (key == "wt") wt = std::stof(value);
@@ -422,6 +443,8 @@ void Config::printConfig() const {
     std::cout << "allow_shell_exec    : " << (allow_shell_exec ? "true" : "false") << "\n";
     std::cout << "allow_web           : " << (allow_web ? "true" : "false") << "\n";
     std::cout << "allow_file_io       : " << (allow_file_io ? "true" : "false") << "\n";
+    std::cout << "allow_evaluate_tool_in_plans: "
+              << (allow_evaluate_tool_in_plans ? "true" : "false") << "\n";
     std::cout << "wq                  : " << wq << "\n";
     std::cout << "wd                  : " << wd << "\n";
     std::cout << "wt                  : " << wt << "\n";

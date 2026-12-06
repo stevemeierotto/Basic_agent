@@ -1119,6 +1119,7 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step) {
             return result;
         }
 
+        // Containment denies all tools first — including evaluate (do not weaken).
         if (Thoth::FixedEvidenceContainment::enabled()) {
             const nlohmann::json toolOutput =
                 toolRegistry_->executeTool(safeRequestedToolName(step), nlohmann::json::object());
@@ -1129,6 +1130,39 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step) {
         }
 
         std::string toolName = extractToolName(step.payload);
+        if (toolName.empty()) {
+            toolName = safeRequestedToolName(step);
+        }
+
+        // Stage 2 dispatch-time authorization (resumed / revised / hand-built plans).
+        // Flag OFF: evaluate is never authorized (other tools keep prior behavior).
+        // Flag ON: evaluate-only — never blanket external-tool authorization.
+        const bool evaluateOnly =
+            config_ && config_->allow_evaluate_tool_in_plans;
+        if (evaluateOnly) {
+            if (toolName != "evaluate") {
+                result.success = false;
+                result.error_message =
+                    "Only the evaluate tool is authorized for goal execution";
+                result.data = {
+                    {"status", "error"},
+                    {"error_message", result.error_message},
+                    {"tool", toolName},
+                };
+                return result;
+            }
+        } else if (toolName == "evaluate") {
+            result.success = false;
+            result.error_message =
+                "evaluate TOOL steps are not authorized for goal execution";
+            result.data = {
+                {"status", "error"},
+                {"error_message", result.error_message},
+                {"tool", toolName},
+            };
+            return result;
+        }
+
         nlohmann::json toolArgs = extractToolArgs(step.payload);
         if (!toolArgs.contains("confirmed")) {
             toolArgs["confirmed"] = true;

@@ -7,6 +7,7 @@
  */
 
 #include "../include/plan_validator.h"
+#include "../include/evaluate_tool.h"
 #include "../include/goal_text_utils.h"
 #include "../include/retrieval_step_query.h"
 #include "../include/json.hpp"
@@ -29,6 +30,29 @@ bool stepHasToolPayload(const PlanStep& step) {
         return false;
     }
     return step.payload.contains("tool") || step.payload.contains("tool_name");
+}
+
+std::string resolveToolName(const PlanStep& step) {
+    if (step.payload.is_object()) {
+        if (step.payload.contains("tool") && step.payload["tool"].is_string()) {
+            return step.payload["tool"].get<std::string>();
+        }
+        if (step.payload.contains("tool_name") && step.payload["tool_name"].is_string()) {
+            return step.payload["tool_name"].get<std::string>();
+        }
+    }
+    if (step.tool.is_string()) {
+        return step.tool.get<std::string>();
+    }
+    if (step.tool.is_object()) {
+        if (step.tool.contains("tool") && step.tool["tool"].is_string()) {
+            return step.tool["tool"].get<std::string>();
+        }
+        if (step.tool.contains("tool_name") && step.tool["tool_name"].is_string()) {
+            return step.tool["tool_name"].get<std::string>();
+        }
+    }
+    return {};
 }
 
 /** Empty LLM depends_on → wait for every preceding step (preserves explicit lists). */
@@ -122,6 +146,51 @@ bool hasDependencyCycle(const Plan& plan, std::string& reason) {
     return false;
 }
 
+bool rejectToolAndNodePolicy(const Plan& plan, ToolPlanPolicy policy, std::string& reason) {
+    if (policy == ToolPlanPolicy::None) {
+        for (const auto& step : plan.steps) {
+            if (step.type == StepType::TOOL || stepHasToolPayload(step)) {
+                reason = "TOOL steps are not allowed for corpus Q&A plans";
+                return true;
+            }
+            if (step.type == StepType::NODE) {
+                reason = "NODE steps are not allowed for corpus Q&A plans";
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // EvaluateOnly: NODE forbidden; TOOL only when name is exactly evaluate;
+    // evaluate must not precede the first RETRIEVAL.
+    bool sawRetrieval = false;
+    for (const auto& step : plan.steps) {
+        if (step.type == StepType::NODE) {
+            reason = "NODE steps are not allowed for corpus Q&A plans";
+            return true;
+        }
+        if (step.type == StepType::RETRIEVAL) {
+            sawRetrieval = true;
+        }
+        if (step.type == StepType::TOOL || stepHasToolPayload(step)) {
+            const std::string name = resolveToolName(step);
+            if (name.empty()) {
+                reason = "TOOL step missing tool name";
+                return true;
+            }
+            if (name != EvaluateTool::kName) {
+                reason = "Only the evaluate tool is allowed for corpus Q&A plans";
+                return true;
+            }
+            if (!sawRetrieval) {
+                reason = "evaluate TOOL steps must appear after the first RETRIEVAL";
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 Plan PlanValidator::createFallbackPlan(const std::string& plan_id, const std::string& goal) {
@@ -152,6 +221,11 @@ Plan PlanValidator::createFallbackPlan(const std::string& plan_id, const std::st
 }
 
 PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_tool_steps) {
+    return validateAndRepair(
+        plan, allow_tool_steps ? ToolPlanPolicy::EvaluateOnly : ToolPlanPolicy::None);
+}
+
+PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, ToolPlanPolicy policy) {
     PlanValidationResult result;
 
     if (plan.steps.empty()) {
@@ -159,17 +233,8 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
         return result;
     }
 
-    if (!allow_tool_steps) {
-        for (const auto& step : plan.steps) {
-            if (step.type == StepType::TOOL || stepHasToolPayload(step)) {
-                result.reason = "TOOL steps are not allowed for corpus Q&A plans";
-                return result;
-            }
-            if (step.type == StepType::NODE) {
-                result.reason = "NODE steps are not allowed for corpus Q&A plans";
-                return result;
-            }
-        }
+    if (rejectToolAndNodePolicy(plan, policy, result.reason)) {
+        return result;
     }
 
     bool hasRetrieval = false;
@@ -183,27 +248,26 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
         }
     }
 
-    if (!allow_tool_steps) {
-        if (!hasRetrieval) {
-            result.reason = "Corpus Q&A plan requires a RETRIEVAL step";
-            return result;
-        }
-        if (!hasLlm) {
-            result.reason = "Corpus Q&A plan requires an LLM step";
-            return result;
-        }
+    // Corpus Q&A structural rules apply for None and EvaluateOnly (never unrestricted).
+    if (!hasRetrieval) {
+        result.reason = "Corpus Q&A plan requires a RETRIEVAL step";
+        return result;
+    }
+    if (!hasLlm) {
+        result.reason = "Corpus Q&A plan requires an LLM step";
+        return result;
+    }
 
-        const auto firstNonTool = std::find_if(plan.steps.begin(), plan.steps.end(), [](const PlanStep& s) {
-            return s.type != StepType::TOOL;
-        });
-        if (firstNonTool != plan.steps.end() && firstNonTool->type != StepType::RETRIEVAL) {
-            result.reason = "First executable step must be RETRIEVAL";
-            return result;
-        }
-        if (firstNonTool != plan.steps.end() && !firstNonTool->depends_on.empty()) {
-            result.reason = "First RETRIEVAL step must have empty depends_on";
-            return result;
-        }
+    const auto firstNonTool = std::find_if(plan.steps.begin(), plan.steps.end(), [](const PlanStep& s) {
+        return s.type != StepType::TOOL;
+    });
+    if (firstNonTool != plan.steps.end() && firstNonTool->type != StepType::RETRIEVAL) {
+        result.reason = "First executable step must be RETRIEVAL";
+        return result;
+    }
+    if (firstNonTool != plan.steps.end() && !firstNonTool->depends_on.empty()) {
+        result.reason = "First RETRIEVAL step must have empty depends_on";
+        return result;
     }
 
     if (plan.steps.size() < 2) {
@@ -211,19 +275,17 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_too
         return result;
     }
 
-    if (!allow_tool_steps) {
-        for (const auto& step : plan.steps) {
-            if (step.type != StepType::RETRIEVAL) {
-                continue;
-            }
-            const bool queryOk = step.payload.is_object() && step.payload.contains("query")
-                && step.payload["query"].is_string()
-                && step.payload["query"].get<std::string>().find_first_not_of(" \t\n\r")
-                       != std::string::npos;
-            if (!queryOk) {
-                result.reason = "RETRIEVAL step requires a nonempty query";
-                return result;
-            }
+    for (const auto& step : plan.steps) {
+        if (step.type != StepType::RETRIEVAL) {
+            continue;
+        }
+        const bool queryOk = step.payload.is_object() && step.payload.contains("query")
+            && step.payload["query"].is_string()
+            && step.payload["query"].get<std::string>().find_first_not_of(" \t\n\r")
+                   != std::string::npos;
+        if (!queryOk) {
+            result.reason = "RETRIEVAL step requires a nonempty query";
+            return result;
         }
     }
 

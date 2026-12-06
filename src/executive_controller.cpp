@@ -16,6 +16,7 @@
 #include "../include/fixed_plan_run.h"
 #include "../include/generation_call.h"
 #include "../include/llm_interface.h"
+#include "../include/llm_planner.h"
 #include "../include/logger.h"
 #include "../include/grag_scorer.h"
 #include "../include/memory.h"
@@ -422,6 +423,9 @@ void ExecutiveController::set_config(Config* cfg) {
     config_ = cfg;
     if (workflow_engine_) {
         workflow_engine_->setConfig(cfg);
+    }
+    if (auto llm_planner = std::dynamic_pointer_cast<LLMPlanner>(planner_)) {
+        llm_planner->setConfig(cfg);
     }
 }
 

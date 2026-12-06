@@ -8,6 +8,7 @@
 
 #include "../include/llm_planner.h"
 #include "../include/alp_sha256.h"
+#include "../include/config.h"
 #include "../include/generation_budget.h"
 #include "../include/generation_call_log.h"
 #include "../include/logger.h"
@@ -82,7 +83,7 @@ namespace Thoth {
 GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
                                             const std::string& plan_id,
                                             const std::string& prompt_goal,
-                                            bool allow_tool_steps) {
+                                            ToolPlanPolicy policy) {
     GeneratedPlanAssessment assessment;
     std::string parser_reason;
     auto parsed = PlanParser::parse(llm_response, plan_id, &parser_reason);
@@ -93,7 +94,7 @@ GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
 
     Plan candidate = parsed.value();
     candidate.goal = prompt_goal;
-    auto validation = PlanValidator::validateAndRepair(candidate, allow_tool_steps);
+    auto validation = PlanValidator::validateAndRepair(candidate, policy);
     assessment.depends_on_repaired = validation.depends_on_repaired;
     if (validation.valid) {
         assessment.plan = candidate;
@@ -102,6 +103,17 @@ GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
     }
     assessment.reason = validation.reason;
     return assessment;
+}
+
+GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
+                                            const std::string& plan_id,
+                                            const std::string& prompt_goal,
+                                            bool allow_tool_steps) {
+    return assessGeneratedPlan(
+        llm_response,
+        plan_id,
+        prompt_goal,
+        allow_tool_steps ? ToolPlanPolicy::EvaluateOnly : ToolPlanPolicy::None);
 }
 
 const char* plannerFailureClassLabel(PlannerFailureClass failure) {
@@ -122,6 +134,9 @@ bool isSchemaAssessmentReason(const std::string& reason) {
         || reason == "Plan contains no steps."
         || reason.rfind("Plan has no steps", 0) == 0
         || reason.rfind("TOOL steps", 0) == 0
+        || reason.rfind("TOOL step missing", 0) == 0
+        || reason.rfind("Only the evaluate tool", 0) == 0
+        || reason.rfind("evaluate TOOL steps must", 0) == 0
         || reason.rfind("NODE steps", 0) == 0
         || reason.rfind("Corpus Q&A", 0) == 0
         || reason.rfind("First executable step", 0) == 0
@@ -203,14 +218,14 @@ namespace {
 std::optional<Plan> parsePlanWithValidation(const std::string& llm_response,
                                             const std::string& plan_id,
                                             const std::string& prompt_goal,
-                                            bool allow_tool_steps,
+                                            Thoth::ToolPlanPolicy policy,
                                             bool& depends_on_repaired,
                                             bool& fallback_used,
                                             std::string& validation_reason) {
     depends_on_repaired = false;
     fallback_used = false;
     const Thoth::GeneratedPlanAssessment assessment =
-        Thoth::assessGeneratedPlan(llm_response, plan_id, prompt_goal, allow_tool_steps);
+        Thoth::assessGeneratedPlan(llm_response, plan_id, prompt_goal, policy);
     depends_on_repaired = assessment.depends_on_repaired;
     validation_reason = assessment.reason;
     return assessment.plan;
@@ -248,6 +263,13 @@ LLMPlanner::LLMPlanner(std::shared_ptr<Memory> memory,
                        std::shared_ptr<PromptFactory> prompt_factory,
                        LLMInterface* llm) 
     : memory_(memory), rag_(rag), prompt_factory_(prompt_factory), llm_(llm) {}
+
+Thoth::ToolPlanPolicy LLMPlanner::activeToolPlanPolicy() const {
+    if (config_ && config_->allow_evaluate_tool_in_plans) {
+        return Thoth::ToolPlanPolicy::EvaluateOnly;
+    }
+    return Thoth::ToolPlanPolicy::None;
+}
 
 static int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -498,7 +520,8 @@ Plan LLMPlanner::create_plan(const std::string& goal,
         validation_reason = first.error;
     } else {
         validated = parsePlanWithValidation(
-            first.text, plan.plan_id, prompt_goal, false, depends_on_repaired, fallback_used, validation_reason);
+            first.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired, fallback_used,
+            validation_reason);
         first_failure = Thoth::classifyPlannerFailure(
             true, first.finish_reason, validation_reason, validated.has_value());
     }
@@ -524,7 +547,8 @@ Plan LLMPlanner::create_plan(const std::string& goal,
             validated.reset();
         } else {
             validated = parsePlanWithValidation(
-                second.text, plan.plan_id, prompt_goal, false, depends_on_repaired, fallback_used, validation_reason);
+                second.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired, fallback_used,
+                validation_reason);
             second_failure = Thoth::classifyPlannerFailure(
                 true, second.finish_reason, validation_reason, validated.has_value());
         }
@@ -638,7 +662,8 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
         validation_reason = first.error;
     } else {
         validated = parsePlanWithValidation(
-            first.text, existing_plan.plan_id, prompt_goal, false, depends_on_repaired, fallback_used, validation_reason);
+            first.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired,
+            fallback_used, validation_reason);
         first_failure = Thoth::classifyPlannerFailure(
             true, first.finish_reason, validation_reason, validated.has_value());
     }
@@ -666,8 +691,8 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
             validated.reset();
         } else {
             validated = parsePlanWithValidation(
-                second.text, existing_plan.plan_id, prompt_goal, false, depends_on_repaired, fallback_used,
-                validation_reason);
+                second.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired,
+                fallback_used, validation_reason);
             second_failure = Thoth::classifyPlannerFailure(
                 true, second.finish_reason, validation_reason, validated.has_value());
         }

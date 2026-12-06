@@ -117,12 +117,17 @@ nlohmann::json EvaluateTool::execute(const nlohmann::json& input) const {
         if (!input.is_object()) {
             return errorResult("input must be a JSON object");
         }
-        if (input.size() != 1 || !input.contains("operations")) {
-            // additionalProperties: false — reject unknown top-level keys when present
-            if (!input.contains("operations")) {
-                return errorResult("missing required field 'operations'");
+        if (!input.contains("operations")) {
+            return errorResult("missing required field 'operations'");
+        }
+        // WorkflowEngine / ToolRegistry may inject confirmed for the shared
+        // confirmation protocol; evaluate ignores it. Reject any other keys.
+        for (auto it = input.begin(); it != input.end(); ++it) {
+            if (it.key() != "operations" && it.key() != "confirmed") {
+                return errorResult(
+                    "unexpected fields in input (only 'operations' allowed; "
+                    "optional 'confirmed' ignored)");
             }
-            return errorResult("unexpected fields in input (only 'operations' allowed)");
         }
         const auto& ops = input["operations"];
         if (!ops.is_array()) {

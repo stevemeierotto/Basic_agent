@@ -49,6 +49,12 @@ public:
     bool allow_shell_exec = false;
     bool allow_web = true;
     bool allow_file_io = true;
+    /**
+     * Stage 2: permit evaluate-only TOOL steps on goal plans (default OFF).
+     * Env: THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS=1. Does not advertise to chat/planner.
+     * Dispatch-time enforcement still required for resumed/manual plans.
+     */
+    bool allow_evaluate_tool_in_plans = false;
 
     // Phase 5.1: Retrieval Weights
     float wq = 0.4f;
