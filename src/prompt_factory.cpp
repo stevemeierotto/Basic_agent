@@ -681,7 +681,8 @@ std::string PromptFactory::applySubstitutions(std::string templateStr, const std
 std::string PromptFactory::getToolList() {
     if (!config.enableTools) return "";
 
-    auto tools = ToolRegistry::instance().getAvailableTools();
+    // Advertise only prompt-safe tools (excludes Stage-1 evaluate).
+    auto tools = ToolRegistry::instance().getPromptAdvertisedTools();
     if (tools.empty()) return "";
 
     std::ostringstream oss;

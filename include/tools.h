@@ -55,6 +55,17 @@ public:
     std::vector<const ITool*> getAvailableTools() const;
 
     /**
+     * @brief Tools safe to advertise in chat prompts and capability lists.
+     * Excludes Stage-1 `evaluate` (registered for execution; not planner/chat-selected).
+     */
+    std::vector<const ITool*> getPromptAdvertisedTools() const;
+
+    /**
+     * @brief Whether a tool name may appear in prompts / capability advertising.
+     */
+    static bool isPromptAdvertised(const std::string& name);
+
+    /**
      * @brief Singleton instance of the ToolRegistry.
      */
     static ToolRegistry& instance();

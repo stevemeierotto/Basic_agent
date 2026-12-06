@@ -2689,7 +2689,8 @@ ExecutiveController::assessment_capability_context_unlocked() const {
     }
     caps.fixed_plan_restricted = !fixed_evidence_roots_.empty();
     if (tool_registry_) {
-        for (const ITool* tool : tool_registry_->getAvailableTools()) {
+        // Exclude Stage-1 evaluate from capability advertising (registered but not selectable).
+        for (const ITool* tool : tool_registry_->getPromptAdvertisedTools()) {
             if (tool) caps.registered_tool_names.push_back(tool->name());
         }
     }

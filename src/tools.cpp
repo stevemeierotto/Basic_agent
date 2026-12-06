@@ -1,6 +1,7 @@
 #include "tools.h"
 #include "config.h"
 #include "../include/fixed_evidence_containment.h"
+#include "evaluate_tool.h"
 #include "gmail_read_labels_tool.h"
 #include "summarize_text_tool.h"
 #include "project_analyze_tool.h"
@@ -22,6 +23,8 @@ ToolRegistry::ToolRegistry() {
     registerTool(std::make_unique<CodeModifyTool>());
     registerTool(std::make_unique<WebScrapeTool>());
     registerTool(std::make_unique<GmailReadMessagesTool>());
+    // Stage 1: registered for ToolRegistry execution; not prompt-advertised (see isPromptAdvertised).
+    registerTool(std::make_unique<EvaluateTool>());
 }
 
 void ToolRegistry::initialize(std::shared_ptr<Thoth::FactStore> factStore, class LLMInterface* llm) {
@@ -90,6 +93,25 @@ std::vector<const ITool*> ToolRegistry::getAvailableTools() const {
     }
 
     return available;
+}
+
+bool ToolRegistry::isPromptAdvertised(const std::string& name) {
+    // Stage 1 evaluate: executable via registry, not offered to chat/planner selection.
+    return name != EvaluateTool::kName;
+}
+
+std::vector<const ITool*> ToolRegistry::getPromptAdvertisedTools() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<const ITool*> advertised;
+    advertised.reserve(tools_.size());
+
+    for (const auto& [name, tool] : tools_) {
+        if (isPromptAdvertised(name)) {
+            advertised.push_back(tool.get());
+        }
+    }
+
+    return advertised;
 }
 
 ToolRegistry& ToolRegistry::instance() {
