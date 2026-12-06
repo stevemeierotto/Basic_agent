@@ -55,6 +55,11 @@ std::string resolveToolName(const PlanStep& step) {
     return {};
 }
 
+bool isEvaluateToolStep(const PlanStep& step) {
+    return (step.type == StepType::TOOL || stepHasToolPayload(step))
+        && resolveToolName(step) == EvaluateTool::kName;
+}
+
 /** Empty LLM depends_on → wait for every preceding step (preserves explicit lists). */
 void wirePrecedingLlmDependencies(Plan& plan, bool& repaired) {
     for (std::size_t i = 0; i < plan.steps.size(); ++i) {
@@ -69,6 +74,90 @@ void wirePrecedingLlmDependencies(Plan& plan, bool& repaired) {
         }
         repaired = true;
     }
+}
+
+/**
+ * Stage 4a: each evaluate TOOL must be listed in a subsequent LLM depends_on so
+ * Stage 3 delivery can include it. If missing, append to the nearest later LLM.
+ */
+bool wireEvaluateIntoConsumingLlm(Plan& plan, bool& repaired, std::string& reason) {
+    for (std::size_t i = 0; i < plan.steps.size(); ++i) {
+        const auto& step = plan.steps[i];
+        if (!isEvaluateToolStep(step)) {
+            continue;
+        }
+
+        bool consumed = false;
+        std::size_t nearest_llm = plan.steps.size();
+        for (std::size_t j = i + 1; j < plan.steps.size(); ++j) {
+            if (plan.steps[j].type != StepType::LLM) {
+                continue;
+            }
+            if (nearest_llm == plan.steps.size()) {
+                nearest_llm = j;
+            }
+            const auto& deps = plan.steps[j].depends_on;
+            if (std::find(deps.begin(), deps.end(), step.step_id) != deps.end()) {
+                consumed = true;
+                break;
+            }
+        }
+        if (consumed) {
+            continue;
+        }
+        if (nearest_llm == plan.steps.size()) {
+            reason = "evaluate TOOL step '" + step.step_id
+                + "' must precede a consuming LLM step";
+            return false;
+        }
+        plan.steps[nearest_llm].depends_on.push_back(step.step_id);
+        repaired = true;
+    }
+    return true;
+}
+
+/** Stage 4a: evaluate payloads must carry literal JSON number/boolean operands. */
+bool validateEvaluateLiteralOperands(const Plan& plan, std::string& reason) {
+    for (const auto& step : plan.steps) {
+        if (!isEvaluateToolStep(step)) {
+            continue;
+        }
+        if (!step.payload.is_object()) {
+            reason = "evaluate TOOL step '" + step.step_id
+                + "' requires payload.operations array with literal operands";
+            return false;
+        }
+        // Accept top-level operations or nested args.operations (WorkflowEngine extractToolArgs).
+        const nlohmann::json* operations = nullptr;
+        if (step.payload.contains("operations") && step.payload["operations"].is_array()) {
+            operations = &step.payload["operations"];
+        } else if (step.payload.contains("args") && step.payload["args"].is_object()
+                   && step.payload["args"].contains("operations")
+                   && step.payload["args"]["operations"].is_array()) {
+            operations = &step.payload["args"]["operations"];
+        }
+        if (!operations) {
+            reason = "evaluate TOOL step '" + step.step_id
+                + "' requires payload.operations array with literal operands";
+            return false;
+        }
+        for (const auto& op : *operations) {
+            if (!op.is_object() || !op.contains("args") || !op["args"].is_array()) {
+                reason = "evaluate TOOL step '" + step.step_id
+                    + "' operations require an args array of literal JSON numbers or booleans";
+                return false;
+            }
+            for (const auto& arg : op["args"]) {
+                if (!arg.is_number() && !arg.is_boolean()) {
+                    reason = "evaluate TOOL step '" + step.step_id
+                        + "' operands must be JSON numbers or booleans "
+                          "(literal goal-supplied values only)";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool hasDuplicateStepIds(const Plan& plan, std::string& reason) {
@@ -304,6 +393,26 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, ToolPlanPolicy
     }
 
     wirePrecedingLlmDependencies(plan, result.depends_on_repaired);
+
+    if (policy == ToolPlanPolicy::EvaluateOnly) {
+        if (!validateEvaluateLiteralOperands(plan, result.reason)) {
+            return result;
+        }
+        if (!wireEvaluateIntoConsumingLlm(plan, result.depends_on_repaired, result.reason)) {
+            return result;
+        }
+    }
+
+    // Re-check after automatic wiring: repairs may introduce unknown ids or cycles
+    // (e.g. forward depends_on into an empty-LLM / evaluate consumer that then
+    // gets the earlier step appended). Forward-dependency semantics are unchanged;
+    // cycles simply fail closed.
+    if (hasUnknownDependencies(plan, result.reason)) {
+        return result;
+    }
+    if (hasDependencyCycle(plan, result.reason)) {
+        return result;
+    }
 
     // Phase A: LLM/synthesis steps do not retry under the shared step deadline.
     for (auto& step : plan.steps) {

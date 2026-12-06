@@ -56,7 +56,8 @@ PlannerFailureClass classifyPlannerFailure(bool provider_ok,
 std::string buildPlannerRetryPrompt(const std::string& prompt,
                                     const std::string& validation_reason,
                                     const std::string& previous_response,
-                                    PlannerFailureClass failure);
+                                    PlannerFailureClass failure,
+                                    ToolPlanPolicy tool_policy = ToolPlanPolicy::None);
 
 struct LibraryProvenance {
     std::string path;

@@ -50,8 +50,10 @@ public:
     bool allow_web = true;
     bool allow_file_io = true;
     /**
-     * Stage 2: permit evaluate-only TOOL steps on goal plans (default OFF).
-     * Env: THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS=1. Does not advertise to chat/planner.
+     * Stage 2/4a: permit evaluate-only TOOL steps on goal plans (default OFF).
+     * Env: THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS=1.
+     * When ON, planner generation/revision/retry may emit evaluate with goal-literal
+     * operands (Stage 4a). Still not advertised in chat or Slice C capability lists.
      * Dispatch-time enforcement still required for resumed/manual plans.
      */
     bool allow_evaluate_tool_in_plans = false;

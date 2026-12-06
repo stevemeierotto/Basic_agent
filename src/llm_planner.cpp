@@ -146,7 +146,8 @@ bool isSchemaAssessmentReason(const std::string& reason) {
         || reason.rfind("RETRIEVAL step '", 0) == 0
         || reason.rfind("Duplicate step_id", 0) == 0
         || reason.rfind("Unknown depends_on", 0) == 0
-        || reason.rfind("Dependency cycle", 0) == 0;
+        || reason.rfind("Dependency cycle", 0) == 0
+        || reason.rfind("evaluate TOOL step '", 0) == 0;
 }
 
 std::string capDiagnostic(const std::string& text) {
@@ -181,12 +182,21 @@ PlannerFailureClass classifyPlannerFailure(bool provider_ok,
 std::string buildPlannerRetryPrompt(const std::string& prompt,
                                     const std::string& validation_reason,
                                     const std::string& previous_response,
-                                    PlannerFailureClass failure) {
+                                    PlannerFailureClass failure,
+                                    ToolPlanPolicy tool_policy) {
+    const bool evaluateOnly = (tool_policy == ToolPlanPolicy::EvaluateOnly);
+    const char* allowedSteps = evaluateOnly
+        ? "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
+          "The only allowed TOOL is evaluate with literal JSON number/boolean operands from the Goal. "
+          "Any consuming LLM must list the evaluate step_id in depends_on. Do not emit other TOOL or NODE steps."
+        : "further RETRIEVAL and LLM steps are allowed with depends_on on each LLM step. "
+          "Do not emit TOOL or NODE steps.";
     std::string retry = prompt + "\n\nERROR: " + validation_reason + ". ";
     switch (failure) {
         case PlannerFailureClass::Length:
-            retry += "Respond with JSON only. First step MUST be RETRIEVAL; further RETRIEVAL and LLM "
-                     "steps are allowed with depends_on on each LLM step. Do not emit TOOL or NODE steps.\n";
+            retry += "Respond with JSON only. First step MUST be RETRIEVAL; ";
+            retry += allowedSteps;
+            retry += "\n";
             retry += "Previous response omitted because it hit the completion token limit.";
             return retry;
         case PlannerFailureClass::Parse:
@@ -194,8 +204,14 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
             return retry;
         case PlannerFailureClass::Schema:
             retry += "A required field is missing or invalid. Return a new JSON plan with a nonempty "
-                     "description on every step, a nonempty retrieval query, and depends_on on each LLM step. "
-                     "Do not emit TOOL or NODE steps. Do not repeat the rejected plan.\n";
+                     "description on every step, a nonempty retrieval query, and depends_on on each LLM step. ";
+            if (evaluateOnly) {
+                retry += "evaluate TOOL steps (if any) must use literal operands and be listed in the "
+                         "consuming LLM depends_on. Do not emit other TOOL or NODE steps. ";
+            } else {
+                retry += "Do not emit TOOL or NODE steps. ";
+            }
+            retry += "Do not repeat the rejected plan.\n";
             return retry;
         case PlannerFailureClass::Provider:
             retry += "The model provider failed. This is not a schema error. Return one complete JSON plan.\n";
@@ -206,8 +222,9 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
         case PlannerFailureClass::None:
             break;
     }
-    retry += "Respond with JSON only. First step MUST be RETRIEVAL; further RETRIEVAL and LLM steps "
-             "are allowed with depends_on on each LLM step. Do not emit TOOL or NODE steps.\n";
+    retry += "Respond with JSON only. First step MUST be RETRIEVAL; ";
+    retry += allowedSteps;
+    retry += "\n";
     return retry;
 }
 
@@ -419,9 +436,10 @@ Plan LLMPlanner::create_plan(const std::string& goal,
     const bool plan_reuse_in_goal = !reuse_block.empty();
 
     Thoth::PlannerPromptMetrics prompt_metrics;
+    const Thoth::ToolPlanPolicy tool_policy = activeToolPlanPolicy();
     std::string prompt = prompt_factory_->buildPlanPrompt(
         prompt_goal, strategy_context, past_experience, &prompt_metrics,
-        continuation_core_context, predecessor_lineage_context);
+        continuation_core_context, predecessor_lineage_context, tool_policy);
     if (plan_reuse_in_goal) {
         prompt_metrics.plan_reuse_bytes = reuse_block.size();
     }
@@ -535,7 +553,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
 
         const std::string diagnostic = first.ok ? first.text : first.error;
         std::string retry_prompt = Thoth::buildPlannerRetryPrompt(
-            prompt, validation_reason, diagnostic, first_failure);
+            prompt, validation_reason, diagnostic, first_failure, tool_policy);
         Thoth::GenerationCallContext retry = call;
         retry.call_type = "plan_retry";
         retry.attempt = 1;
@@ -592,11 +610,13 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
     const auto [prompt_goal, _] = Thoth::splitPlanReuseInjection(existing_plan.goal);
 
     Thoth::PlannerPromptMetrics prompt_metrics;
+    const Thoth::ToolPlanPolicy tool_policy = activeToolPlanPolicy();
     std::string prompt = prompt_factory_->buildRevisionPrompt(
         prompt_goal,
         existing_plan.toLlmFacingJson().dump(),
         step_result.dump(),
-        &prompt_metrics);
+        &prompt_metrics,
+        tool_policy);
 
     StructuredLogger::instance().log(
         LogLevel::Info,
@@ -677,7 +697,7 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
 
         const std::string diagnostic = first.ok ? first.text : first.error;
         std::string retry_prompt = Thoth::buildPlannerRetryPrompt(
-            prompt, validation_reason, diagnostic, first_failure);
+            prompt, validation_reason, diagnostic, first_failure, tool_policy);
         Thoth::GenerationCallContext retry = call;
         retry.call_type = "revision_retry";
         retry.attempt = 1;

@@ -96,7 +96,8 @@ std::vector<const ITool*> ToolRegistry::getAvailableTools() const {
 }
 
 bool ToolRegistry::isPromptAdvertised(const std::string& name) {
-    // Stage 1 evaluate: executable via registry, not offered to chat/planner selection.
+    // evaluate: registered for execution; excluded from chat / Slice C capability lists.
+    // Stage 4a planner advertising is gated via EvaluateOnly plan templates, not this list.
     return name != EvaluateTool::kName;
 }
 

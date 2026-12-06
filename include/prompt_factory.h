@@ -15,6 +15,7 @@
 #include "rag.h"
 #include "planner_injection_config.h"
 #include "chat_rag_observability.h"
+#include "plan_validator.h"
 
 class PromptFactory {
 public:
@@ -100,17 +101,23 @@ public:
      *        and core cannot hold it, metrics.continuation_context_undeliverable
      *        is set and the returned prompt must not be used for silent planning.
      */
+    /**
+     * @param tool_policy Stage 4a: EvaluateOnly swaps in evaluate-capable plan rules/schema.
+     *        None preserves production RETRIEVAL/LLM-only templates (default).
+     */
     std::string buildPlanPrompt(const std::string& goal,
                                 const std::string& strategy_context,
                                 const std::string& past_experience,
                                 Thoth::PlannerPromptMetrics* metrics = nullptr,
                                 const std::string& continuation_core_context = "",
-                                const std::string& predecessor_lineage_context = "");
+                                const std::string& predecessor_lineage_context = "",
+                                Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None);
 
     std::string buildRevisionPrompt(const std::string& goal,
                                     const std::string& existing_plan_json,
                                     const std::string& failed_step_result_json,
-                                    Thoth::PlannerPromptMetrics* metrics = nullptr);
+                                    Thoth::PlannerPromptMetrics* metrics = nullptr,
+                                    Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None);
 
     /** Writes bundled plan templates into agent_workspace when missing. */
     static void ensureDefaultTemplatesExist();
