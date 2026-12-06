@@ -113,6 +113,76 @@ const char* kEvaluateOnlyPlanRevisionTemplate =
     "Existing Plan: {{existing_plan}}\n"
     "Failed Step Result: {{failed_step_result}}\n";
 
+/** Stage 4b.1 — EvaluateOnly + operand binding (literals or framework_op refs). */
+const char* kEvaluateBindingPlanGenerationTemplate =
+    "Rules:\n"
+    "- Respond with one valid JSON object and no markdown fences.\n"
+    "- The object must contain a root plan array.\n"
+    "- Every step needs a nonempty string step_id, a string step_type, and a nonempty string description.\n"
+    "- The first step must be step_type RETRIEVAL with empty depends_on. Its payload needs a nonempty string query. Optional top_k defaults to 5 when omitted; the example uses 5.\n"
+    "- Additional RETRIEVAL, LLM, and evaluate TOOL steps are allowed. Every RETRIEVAL needs a nonempty query. Every LLM step needs depends_on listing the step_ids it must wait for.\n"
+    "- LLM steps are reasoning-capable (they may analyze, compare, or synthesize prior results). Do not prescribe a fixed reasoning method.\n"
+    "- Optional RETRIEVAL payload.retrieval_mode: goal_directed (default) or requirement_directed. Use requirement_directed only when the step targets a stated information need with query-focused ranking; do not mark every follow-up this way.\n"
+    "- Optional RETRIEVAL payload.query_from_depends_on:true resolves the runtime query from the response text of an explicitly listed successful LLM dependency (fallback remains payload.query). When used, depends_on must include that LLM step. An LLM step may be planned solely to formulate a concise information requirement for such a RETRIEVAL.\n"
+    "- depends_on is the wait set for scheduling; LLM prompts include successful steps that have already finished.\n"
+    "- The only allowed TOOL is evaluate (tool name exactly \"evaluate\"). Do not emit any other TOOL. Do not emit NODE steps.\n"
+    "- evaluate operands may be Goal literal JSON numbers/booleans OR framework_op refs "
+      "{\"from_step\":\"<prior evaluate step_id>\",\"kind\":\"framework_op\",\"op_id\":\"<id>\",\"field\":\"result\"}. "
+      "Every operation must have a nonempty unique string id. from_step must appear in that evaluate step's depends_on. "
+      "Do not use llm_extract refs. Do not bind values expected only from retrieval.\n"
+    "- evaluate must appear after the first RETRIEVAL. The consuming LLM step must list the evaluate step_id in depends_on so verified computations are delivered.\n"
+    "- Do not use evaluate for quantities that appear only in retrieved documents (those remain out of scope for this planner mode).\n"
+    "Schema:\n"
+    "{\"plan\":[{\"step_id\":\"retrieve-context\",\"step_type\":\"RETRIEVAL\","
+    "\"description\":\"Retrieve relevant corpus context\",\"payload\":{\"query\":\"...\",\"top_k\":5}},"
+    "{\"step_id\":\"compute\",\"step_type\":\"TOOL\",\"description\":\"Deterministic arithmetic on goal literals\","
+    "\"depends_on\":[\"retrieve-context\"],"
+    "\"payload\":{\"tool\":\"evaluate\",\"operations\":[{\"op\":\"mul\",\"args\":[12,7],\"id\":\"product\"}]}},"
+    "{\"step_id\":\"check\",\"step_type\":\"TOOL\",\"description\":\"Compare prior verified result\","
+    "\"depends_on\":[\"retrieve-context\",\"compute\"],"
+    "\"payload\":{\"tool\":\"evaluate\",\"operations\":[{\"op\":\"eq\",\"args\":["
+    "{\"from_step\":\"compute\",\"kind\":\"framework_op\",\"op_id\":\"product\",\"field\":\"result\"},84],"
+    "\"id\":\"equality\"}]}},"
+    "{\"step_id\":\"synthesize\",\"step_type\":\"LLM\",\"description\":\"Reason over retrieved context and verified computations\","
+    "\"depends_on\":[\"retrieve-context\",\"compute\",\"check\"],\"payload\":{}}]}\n"
+    "Goal: {{goal}}\n"
+    "{{strategy_context}}\n"
+    "{{past_experience}}\n";
+
+const char* kEvaluateBindingPlanRevisionTemplate =
+    "Rules:\n"
+    "- Revise using RETRIEVAL, LLM, and optional evaluate TOOL steps only.\n"
+    "- Respond with JSON only (no markdown fences).\n"
+    "- Minimum 2 steps. First step RETRIEVAL with empty depends_on; further RETRIEVAL, LLM, and evaluate TOOL steps allowed with depends_on on each LLM step.\n"
+    "- Every RETRIEVAL needs a nonempty query. Optional top_k defaults to 5 when omitted; the example uses 5.\n"
+    "- LLM steps are reasoning-capable (they may analyze, compare, or synthesize prior results). Do not prescribe a fixed reasoning method.\n"
+    "- Optional RETRIEVAL payload.retrieval_mode: goal_directed (default) or requirement_directed. Use requirement_directed only when the step targets a stated information need with query-focused ranking; do not mark every follow-up this way.\n"
+    "- Optional RETRIEVAL payload.query_from_depends_on:true resolves the runtime query from the response text of an explicitly listed successful LLM dependency (fallback remains payload.query). When used, depends_on must include that LLM step. An LLM step may be planned solely to formulate a concise information requirement for such a RETRIEVAL.\n"
+    "- depends_on is the wait set for scheduling; LLM prompts include successful steps that have already finished.\n"
+    "- The only allowed TOOL is evaluate (tool name exactly \"evaluate\"). Do not emit any other TOOL. Do not emit NODE steps.\n"
+    "- evaluate operands may be Goal literal JSON numbers/booleans OR framework_op refs "
+      "{\"from_step\":\"<prior evaluate step_id>\",\"kind\":\"framework_op\",\"op_id\":\"<id>\",\"field\":\"result\"}. "
+      "Every operation must have a nonempty unique string id. from_step must appear in that evaluate step's depends_on. "
+      "Do not use llm_extract refs. Do not bind values expected only from retrieval.\n"
+    "- evaluate must appear after the first RETRIEVAL. The consuming LLM step must list the evaluate step_id in depends_on so verified computations are delivered.\n"
+    "- Do not use evaluate for quantities that appear only in retrieved documents (those remain out of scope for this planner mode).\n"
+    "Schema:\n"
+    "{\"plan\":[{\"step_id\":\"retrieve-context\",\"step_type\":\"RETRIEVAL\","
+    "\"description\":\"Retrieve relevant corpus context\",\"payload\":{\"query\":\"...\",\"top_k\":5}},"
+    "{\"step_id\":\"compute\",\"step_type\":\"TOOL\",\"description\":\"Deterministic arithmetic on goal literals\","
+    "\"depends_on\":[\"retrieve-context\"],"
+    "\"payload\":{\"tool\":\"evaluate\",\"operations\":[{\"op\":\"mul\",\"args\":[12,7],\"id\":\"product\"}]}},"
+    "{\"step_id\":\"check\",\"step_type\":\"TOOL\",\"description\":\"Compare prior verified result\","
+    "\"depends_on\":[\"retrieve-context\",\"compute\"],"
+    "\"payload\":{\"tool\":\"evaluate\",\"operations\":[{\"op\":\"eq\",\"args\":["
+    "{\"from_step\":\"compute\",\"kind\":\"framework_op\",\"op_id\":\"product\",\"field\":\"result\"},84],"
+    "\"id\":\"equality\"}]}},"
+    "{\"step_id\":\"synthesize\",\"step_type\":\"LLM\",\"description\":\"Reason over retrieved context and verified computations\","
+    "\"depends_on\":[\"retrieve-context\",\"compute\",\"check\"],\"payload\":{}}]}\n"
+    "Goal: {{goal}}\n"
+    "Existing Plan: {{existing_plan}}\n"
+    "Failed Step Result: {{failed_step_result}}\n";
+
 } // namespace
 
 namespace {
@@ -621,16 +691,19 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
                                             Thoth::PlannerPromptMetrics* metrics,
                                             const std::string& continuation_core_context,
                                             const std::string& predecessor_lineage_context,
-                                            Thoth::ToolPlanPolicy tool_policy) {
-    // EvaluateOnly uses built-in Stage 4a templates so workspace RETRIEVAL/LLM-only
+                                            Thoth::ToolPlanPolicy tool_policy,
+                                            bool allow_operand_binding) {
+    // EvaluateOnly uses built-in Stage 4a/4b.1 templates so workspace RETRIEVAL/LLM-only
     // plan_generation.tmpl files cannot suppress evaluate advertising when enabled.
+    const bool evaluateOnly = (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly);
+    const char* evaluateTemplate = (evaluateOnly && allow_operand_binding)
+                                       ? kEvaluateBindingPlanGenerationTemplate
+                                       : kEvaluateOnlyPlanGenerationTemplate;
     const std::string templateStr =
-        (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly)
-            ? std::string(kEvaluateOnlyPlanGenerationTemplate)
-            : loadTemplate("plan_generation.tmpl", kDefaultPlanGenerationTemplate);
-    const char* builtinFallback = (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly)
-                                      ? kEvaluateOnlyPlanGenerationTemplate
-                                      : kDefaultPlanGenerationTemplate;
+        evaluateOnly ? std::string(evaluateTemplate)
+                     : loadTemplate("plan_generation.tmpl", kDefaultPlanGenerationTemplate);
+    const char* builtinFallback =
+        evaluateOnly ? evaluateTemplate : kDefaultPlanGenerationTemplate;
 
     std::string rules = extractSection(templateStr, "Rules:\n", "Schema:\n");
     std::string schema = extractSection(templateStr, "Schema:\n", "Goal:");
@@ -668,14 +741,17 @@ std::string PromptFactory::buildRevisionPrompt(const std::string& goal,
                                                 const std::string& existing_plan_json,
                                                 const std::string& failed_step_result_json,
                                                 Thoth::PlannerPromptMetrics* metrics,
-                                                Thoth::ToolPlanPolicy tool_policy) {
+                                                Thoth::ToolPlanPolicy tool_policy,
+                                                bool allow_operand_binding) {
+    const bool evaluateOnly = (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly);
+    const char* evaluateTemplate = (evaluateOnly && allow_operand_binding)
+                                       ? kEvaluateBindingPlanRevisionTemplate
+                                       : kEvaluateOnlyPlanRevisionTemplate;
     const std::string templateStr =
-        (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly)
-            ? std::string(kEvaluateOnlyPlanRevisionTemplate)
-            : loadTemplate("plan_revision.tmpl", kDefaultPlanRevisionTemplate);
-    const char* builtinFallback = (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly)
-                                      ? kEvaluateOnlyPlanRevisionTemplate
-                                      : kDefaultPlanRevisionTemplate;
+        evaluateOnly ? std::string(evaluateTemplate)
+                     : loadTemplate("plan_revision.tmpl", kDefaultPlanRevisionTemplate);
+    const char* builtinFallback =
+        evaluateOnly ? evaluateTemplate : kDefaultPlanRevisionTemplate;
 
     std::string rules = extractSection(templateStr, "Rules:\n", "Schema:\n");
     std::string schema = extractSection(templateStr, "Schema:\n", "Goal:");

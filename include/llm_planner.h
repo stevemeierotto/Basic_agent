@@ -41,7 +41,8 @@ const char* plannerFailureClassLabel(PlannerFailureClass failure);
 GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
                                             const std::string& plan_id,
                                             const std::string& prompt_goal,
-                                            ToolPlanPolicy policy = ToolPlanPolicy::None);
+                                            ToolPlanPolicy policy = ToolPlanPolicy::None,
+                                            bool allow_operand_binding = false);
 
 GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
                                             const std::string& plan_id,
@@ -57,7 +58,8 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
                                     const std::string& validation_reason,
                                     const std::string& previous_response,
                                     PlannerFailureClass failure,
-                                    ToolPlanPolicy tool_policy = ToolPlanPolicy::None);
+                                    ToolPlanPolicy tool_policy = ToolPlanPolicy::None,
+                                    bool allow_operand_binding = false);
 
 struct LibraryProvenance {
     std::string path;
@@ -105,7 +107,8 @@ private:
     Config* config_ = nullptr;
 
     Thoth::ToolPlanPolicy activeToolPlanPolicy() const;
-    
+    bool allowOperandBinding() const;
+
     std::string generate_uuid();
     void save_plan(const Plan& plan);
     std::string buildRevisionPromptText(const Plan& existing_plan,

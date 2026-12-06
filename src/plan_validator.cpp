@@ -7,6 +7,7 @@
  */
 
 #include "../include/plan_validator.h"
+#include "../include/evaluate_step_operands.h"
 #include "../include/evaluate_tool.h"
 #include "../include/goal_text_utils.h"
 #include "../include/retrieval_step_query.h"
@@ -116,48 +117,12 @@ bool wireEvaluateIntoConsumingLlm(Plan& plan, bool& repaired, std::string& reaso
     return true;
 }
 
-/** Stage 4a: evaluate payloads must carry literal JSON number/boolean operands. */
-bool validateEvaluateLiteralOperands(const Plan& plan, std::string& reason) {
-    for (const auto& step : plan.steps) {
-        if (!isEvaluateToolStep(step)) {
-            continue;
-        }
-        if (!step.payload.is_object()) {
-            reason = "evaluate TOOL step '" + step.step_id
-                + "' requires payload.operations array with literal operands";
-            return false;
-        }
-        // Accept top-level operations or nested args.operations (WorkflowEngine extractToolArgs).
-        const nlohmann::json* operations = nullptr;
-        if (step.payload.contains("operations") && step.payload["operations"].is_array()) {
-            operations = &step.payload["operations"];
-        } else if (step.payload.contains("args") && step.payload["args"].is_object()
-                   && step.payload["args"].contains("operations")
-                   && step.payload["args"]["operations"].is_array()) {
-            operations = &step.payload["args"]["operations"];
-        }
-        if (!operations) {
-            reason = "evaluate TOOL step '" + step.step_id
-                + "' requires payload.operations array with literal operands";
-            return false;
-        }
-        for (const auto& op : *operations) {
-            if (!op.is_object() || !op.contains("args") || !op["args"].is_array()) {
-                reason = "evaluate TOOL step '" + step.step_id
-                    + "' operations require an args array of literal JSON numbers or booleans";
-                return false;
-            }
-            for (const auto& arg : op["args"]) {
-                if (!arg.is_number() && !arg.is_boolean()) {
-                    reason = "evaluate TOOL step '" + step.step_id
-                        + "' operands must be JSON numbers or booleans "
-                          "(literal goal-supplied values only)";
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
+/** Stage 4a/4b.1: literal-only, or literals XOR framework_op when binding enabled. */
+bool validateEvaluateLiteralOperands(const Plan& plan,
+                                     bool allow_operand_binding,
+                                     std::string& reason) {
+    return EvaluateStepOperands::validateEvaluateOperandFields(
+        plan, allow_operand_binding, reason);
 }
 
 bool hasDuplicateStepIds(const Plan& plan, std::string& reason) {
@@ -311,10 +276,12 @@ Plan PlanValidator::createFallbackPlan(const std::string& plan_id, const std::st
 
 PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, bool allow_tool_steps) {
     return validateAndRepair(
-        plan, allow_tool_steps ? ToolPlanPolicy::EvaluateOnly : ToolPlanPolicy::None);
+        plan, allow_tool_steps ? ToolPlanPolicy::EvaluateOnly : ToolPlanPolicy::None, false);
 }
 
-PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, ToolPlanPolicy policy) {
+PlanValidationResult PlanValidator::validateAndRepair(Plan& plan,
+                                                      ToolPlanPolicy policy,
+                                                      bool allow_operand_binding) {
     PlanValidationResult result;
 
     if (plan.steps.empty()) {
@@ -395,7 +362,7 @@ PlanValidationResult PlanValidator::validateAndRepair(Plan& plan, ToolPlanPolicy
     wirePrecedingLlmDependencies(plan, result.depends_on_repaired);
 
     if (policy == ToolPlanPolicy::EvaluateOnly) {
-        if (!validateEvaluateLiteralOperands(plan, result.reason)) {
+        if (!validateEvaluateLiteralOperands(plan, allow_operand_binding, result.reason)) {
             return result;
         }
         if (!wireEvaluateIntoConsumingLlm(plan, result.depends_on_repaired, result.reason)) {

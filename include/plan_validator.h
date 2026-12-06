@@ -31,15 +31,18 @@ public:
      * Validate a plan for corpus Q&A execution.
      * Structural repair: empty LLM depends_on is wired to every preceding step.
      * EvaluateOnly: also wires each evaluate TOOL into the nearest subsequent LLM
-     * depends_on when missing, and requires literal JSON number/boolean operands.
+     * depends_on when missing, and requires literal JSON number/boolean operands
+     * unless allow_operand_binding is true (Stage 4b.1: literals XOR framework_op refs).
      * After all automatic wiring, unknown depends_on and dependency cycles are
      * revalidated (fail closed). Forward depends_on edges are allowed unless they
      * form a cycle after repair.
      * Rejects TOOL/NODE under None; EvaluateOnly allows evaluate only.
      * Explicit depends_on lists are otherwise preserved. Missing steps or wrong types → invalid.
      */
-    static PlanValidationResult validateAndRepair(Plan& plan,
-                                                  ToolPlanPolicy policy = ToolPlanPolicy::None);
+    static PlanValidationResult validateAndRepair(
+        Plan& plan,
+        ToolPlanPolicy policy = ToolPlanPolicy::None,
+        bool allow_operand_binding = false);
 
     /**
      * Compatibility wrapper. false → None; true → EvaluateOnly

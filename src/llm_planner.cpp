@@ -83,7 +83,8 @@ namespace Thoth {
 GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
                                             const std::string& plan_id,
                                             const std::string& prompt_goal,
-                                            ToolPlanPolicy policy) {
+                                            ToolPlanPolicy policy,
+                                            bool allow_operand_binding) {
     GeneratedPlanAssessment assessment;
     std::string parser_reason;
     auto parsed = PlanParser::parse(llm_response, plan_id, &parser_reason);
@@ -94,7 +95,8 @@ GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
 
     Plan candidate = parsed.value();
     candidate.goal = prompt_goal;
-    auto validation = PlanValidator::validateAndRepair(candidate, policy);
+    auto validation =
+        PlanValidator::validateAndRepair(candidate, policy, allow_operand_binding);
     assessment.depends_on_repaired = validation.depends_on_repaired;
     if (validation.valid) {
         assessment.plan = candidate;
@@ -183,12 +185,18 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
                                     const std::string& validation_reason,
                                     const std::string& previous_response,
                                     PlannerFailureClass failure,
-                                    ToolPlanPolicy tool_policy) {
+                                    ToolPlanPolicy tool_policy,
+                                    bool allow_operand_binding) {
     const bool evaluateOnly = (tool_policy == ToolPlanPolicy::EvaluateOnly);
     const char* allowedSteps = evaluateOnly
-        ? "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
-          "The only allowed TOOL is evaluate with literal JSON number/boolean operands from the Goal. "
-          "Any consuming LLM must list the evaluate step_id in depends_on. Do not emit other TOOL or NODE steps."
+        ? (allow_operand_binding
+               ? "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
+                 "The only allowed TOOL is evaluate. Operands may be Goal literals or framework_op refs "
+                 "to a prior evaluate op_id listed in depends_on (unique operation ids required). "
+                 "Any consuming LLM must list the evaluate step_id in depends_on. Do not emit other TOOL or NODE steps."
+               : "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
+                 "The only allowed TOOL is evaluate with literal JSON number/boolean operands from the Goal. "
+                 "Any consuming LLM must list the evaluate step_id in depends_on. Do not emit other TOOL or NODE steps.")
         : "further RETRIEVAL and LLM steps are allowed with depends_on on each LLM step. "
           "Do not emit TOOL or NODE steps.";
     std::string retry = prompt + "\n\nERROR: " + validation_reason + ". ";
@@ -236,13 +244,14 @@ std::optional<Plan> parsePlanWithValidation(const std::string& llm_response,
                                             const std::string& plan_id,
                                             const std::string& prompt_goal,
                                             Thoth::ToolPlanPolicy policy,
+                                            bool allow_operand_binding,
                                             bool& depends_on_repaired,
                                             bool& fallback_used,
                                             std::string& validation_reason) {
     depends_on_repaired = false;
     fallback_used = false;
-    const Thoth::GeneratedPlanAssessment assessment =
-        Thoth::assessGeneratedPlan(llm_response, plan_id, prompt_goal, policy);
+    const Thoth::GeneratedPlanAssessment assessment = Thoth::assessGeneratedPlan(
+        llm_response, plan_id, prompt_goal, policy, allow_operand_binding);
     depends_on_repaired = assessment.depends_on_repaired;
     validation_reason = assessment.reason;
     return assessment.plan;
@@ -286,6 +295,11 @@ Thoth::ToolPlanPolicy LLMPlanner::activeToolPlanPolicy() const {
         return Thoth::ToolPlanPolicy::EvaluateOnly;
     }
     return Thoth::ToolPlanPolicy::None;
+}
+
+bool LLMPlanner::allowOperandBinding() const {
+    return config_ && config_->allow_evaluate_tool_in_plans
+        && config_->allow_evaluate_operand_binding;
 }
 
 static int64_t nowMs() {
@@ -437,9 +451,11 @@ Plan LLMPlanner::create_plan(const std::string& goal,
 
     Thoth::PlannerPromptMetrics prompt_metrics;
     const Thoth::ToolPlanPolicy tool_policy = activeToolPlanPolicy();
+    const bool operand_binding = allowOperandBinding();
     std::string prompt = prompt_factory_->buildPlanPrompt(
         prompt_goal, strategy_context, past_experience, &prompt_metrics,
-        continuation_core_context, predecessor_lineage_context, tool_policy);
+        continuation_core_context, predecessor_lineage_context, tool_policy,
+        operand_binding);
     if (plan_reuse_in_goal) {
         prompt_metrics.plan_reuse_bytes = reuse_block.size();
     }
@@ -538,8 +554,8 @@ Plan LLMPlanner::create_plan(const std::string& goal,
         validation_reason = first.error;
     } else {
         validated = parsePlanWithValidation(
-            first.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired, fallback_used,
-            validation_reason);
+            first.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), operand_binding,
+            depends_on_repaired, fallback_used, validation_reason);
         first_failure = Thoth::classifyPlannerFailure(
             true, first.finish_reason, validation_reason, validated.has_value());
     }
@@ -553,7 +569,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
 
         const std::string diagnostic = first.ok ? first.text : first.error;
         std::string retry_prompt = Thoth::buildPlannerRetryPrompt(
-            prompt, validation_reason, diagnostic, first_failure, tool_policy);
+            prompt, validation_reason, diagnostic, first_failure, tool_policy, operand_binding);
         Thoth::GenerationCallContext retry = call;
         retry.call_type = "plan_retry";
         retry.attempt = 1;
@@ -565,8 +581,8 @@ Plan LLMPlanner::create_plan(const std::string& goal,
             validated.reset();
         } else {
             validated = parsePlanWithValidation(
-                second.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired, fallback_used,
-                validation_reason);
+                second.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), operand_binding,
+                depends_on_repaired, fallback_used, validation_reason);
             second_failure = Thoth::classifyPlannerFailure(
                 true, second.finish_reason, validation_reason, validated.has_value());
         }
@@ -611,12 +627,14 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
 
     Thoth::PlannerPromptMetrics prompt_metrics;
     const Thoth::ToolPlanPolicy tool_policy = activeToolPlanPolicy();
+    const bool operand_binding = allowOperandBinding();
     std::string prompt = prompt_factory_->buildRevisionPrompt(
         prompt_goal,
         existing_plan.toLlmFacingJson().dump(),
         step_result.dump(),
         &prompt_metrics,
-        tool_policy);
+        tool_policy,
+        operand_binding);
 
     StructuredLogger::instance().log(
         LogLevel::Info,
@@ -682,8 +700,8 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
         validation_reason = first.error;
     } else {
         validated = parsePlanWithValidation(
-            first.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired,
-            fallback_used, validation_reason);
+            first.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(), operand_binding,
+            depends_on_repaired, fallback_used, validation_reason);
         first_failure = Thoth::classifyPlannerFailure(
             true, first.finish_reason, validation_reason, validated.has_value());
     }
@@ -697,7 +715,7 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
 
         const std::string diagnostic = first.ok ? first.text : first.error;
         std::string retry_prompt = Thoth::buildPlannerRetryPrompt(
-            prompt, validation_reason, diagnostic, first_failure, tool_policy);
+            prompt, validation_reason, diagnostic, first_failure, tool_policy, operand_binding);
         Thoth::GenerationCallContext retry = call;
         retry.call_type = "revision_retry";
         retry.attempt = 1;
@@ -711,8 +729,8 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
             validated.reset();
         } else {
             validated = parsePlanWithValidation(
-                second.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(), depends_on_repaired,
-                fallback_used, validation_reason);
+                second.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(),
+                operand_binding, depends_on_repaired, fallback_used, validation_reason);
             second_failure = Thoth::classifyPlannerFailure(
                 true, second.finish_reason, validation_reason, validated.has_value());
         }
@@ -772,7 +790,8 @@ std::string LLMPlanner::buildRevisionPromptText(const Plan& existing_plan,
     const auto [prompt_goal, unused] = Thoth::splitPlanReuseInjection(existing_plan.goal);
     (void)unused;
     return prompt_factory_->buildRevisionPrompt(
-        prompt_goal, existing_plan.toLlmFacingJson().dump(), step_result.dump(), nullptr);
+        prompt_goal, existing_plan.toLlmFacingJson().dump(), step_result.dump(), nullptr,
+        activeToolPlanPolicy(), allowOperandBinding());
 }
 
 std::string LLMPlanner::revisionWrapperSha256(const Plan& existing_plan,

@@ -104,6 +104,7 @@ public:
     /**
      * @param tool_policy Stage 4a: EvaluateOnly swaps in evaluate-capable plan rules/schema.
      *        None preserves production RETRIEVAL/LLM-only templates (default).
+     * @param allow_operand_binding Stage 4b.1: when EvaluateOnly, advertise framework_op refs.
      */
     std::string buildPlanPrompt(const std::string& goal,
                                 const std::string& strategy_context,
@@ -111,13 +112,15 @@ public:
                                 Thoth::PlannerPromptMetrics* metrics = nullptr,
                                 const std::string& continuation_core_context = "",
                                 const std::string& predecessor_lineage_context = "",
-                                Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None);
+                                Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None,
+                                bool allow_operand_binding = false);
 
     std::string buildRevisionPrompt(const std::string& goal,
                                     const std::string& existing_plan_json,
                                     const std::string& failed_step_result_json,
                                     Thoth::PlannerPromptMetrics* metrics = nullptr,
-                                    Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None);
+                                    Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None,
+                                    bool allow_operand_binding = false);
 
     /** Writes bundled plan templates into agent_workspace when missing. */
     static void ensureDefaultTemplatesExist();

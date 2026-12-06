@@ -57,6 +57,13 @@ public:
      * Dispatch-time enforcement still required for resumed/manual plans.
      */
     bool allow_evaluate_tool_in_plans = false;
+    /**
+     * Stage 4b.1: permit framework_op operand refs on evaluate plans (default OFF).
+     * Env: THOTH_ALLOW_EVALUATE_OPERAND_BINDING=1.
+     * Requires allow_evaluate_tool_in_plans for planner advertising; dispatch still
+     * resolves/fail-closes at runtime. Stage 4a literal-only when OFF.
+     */
+    bool allow_evaluate_operand_binding = false;
 
     // Phase 5.1: Retrieval Weights
     float wq = 0.4f;

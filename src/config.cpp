@@ -37,6 +37,7 @@ Config::Config()
       allow_web(true),
       allow_file_io(true),
       allow_evaluate_tool_in_plans(false),
+      allow_evaluate_operand_binding(false),
       wq(0.4f),
       wd(0.4f),
       wt(-0.05f),
@@ -84,6 +85,11 @@ Config::Config()
             (std::string(evalPlans) == "1" || std::string(evalPlans) == "true"
              || std::string(evalPlans) == "TRUE" || std::string(evalPlans) == "on");
     }
+    if (const char* evalBind = std::getenv("THOTH_ALLOW_EVALUATE_OPERAND_BINDING")) {
+        allow_evaluate_operand_binding =
+            (std::string(evalBind) == "1" || std::string(evalBind) == "true"
+             || std::string(evalBind) == "TRUE" || std::string(evalBind) == "on");
+    }
     applyEnvironmentOverrides();
 }
 
@@ -122,6 +128,11 @@ void Config::applyEnvironmentOverrides() {
         allow_evaluate_tool_in_plans =
             (std::string(evalPlans) == "1" || std::string(evalPlans) == "true"
              || std::string(evalPlans) == "TRUE" || std::string(evalPlans) == "on");
+    }
+    if (const char* evalBind = std::getenv("THOTH_ALLOW_EVALUATE_OPERAND_BINDING")) {
+        allow_evaluate_operand_binding =
+            (std::string(evalBind) == "1" || std::string(evalBind) == "true"
+             || std::string(evalBind) == "TRUE" || std::string(evalBind) == "on");
     }
 }
 
@@ -163,6 +174,9 @@ bool Config::loadFromJson(const std::string& path) {
     if (j.contains("allow_file_io")) allow_file_io = j["allow_file_io"];
     if (j.contains("allow_evaluate_tool_in_plans")) {
         allow_evaluate_tool_in_plans = j["allow_evaluate_tool_in_plans"];
+    }
+    if (j.contains("allow_evaluate_operand_binding")) {
+        allow_evaluate_operand_binding = j["allow_evaluate_operand_binding"];
     }
     if (j.contains("similarity_metric") && j["similarity_metric"].is_string()) {
         similarity_metric = j["similarity_metric"];
@@ -273,6 +287,7 @@ bool Config::saveToJson(const std::string& path) const {
     j["allow_web"] = allow_web;
     j["allow_file_io"] = allow_file_io;
     j["allow_evaluate_tool_in_plans"] = allow_evaluate_tool_in_plans;
+    j["allow_evaluate_operand_binding"] = allow_evaluate_operand_binding;
     j["synthesis_max_context_chars"] = synthesis_max_context_chars;
     j["synthesis_num_predict"] = synthesis_num_predict;
     j["max_parallel_retrieval"] = max_parallel_retrieval;
@@ -368,6 +383,9 @@ std::string Config::get(const std::string& key) const {
     if (key == "allow_evaluate_tool_in_plans") {
         return allow_evaluate_tool_in_plans ? "true" : "false";
     }
+    if (key == "allow_evaluate_operand_binding") {
+        return allow_evaluate_operand_binding ? "true" : "false";
+    }
     if (key == "wq") return std::to_string(wq);
     if (key == "wd") return std::to_string(wd);
     if (key == "wt") return std::to_string(wt);
@@ -405,6 +423,9 @@ bool Config::set(const std::string& key, const std::string& value) {
         else if (key == "allow_file_io") allow_file_io = (value == "true");
         else if (key == "allow_evaluate_tool_in_plans") {
             allow_evaluate_tool_in_plans = (value == "true");
+        }
+        else if (key == "allow_evaluate_operand_binding") {
+            allow_evaluate_operand_binding = (value == "true");
         }
         else if (key == "wq") wq = std::stof(value);
         else if (key == "wd") wd = std::stof(value);
@@ -445,6 +466,8 @@ void Config::printConfig() const {
     std::cout << "allow_file_io       : " << (allow_file_io ? "true" : "false") << "\n";
     std::cout << "allow_evaluate_tool_in_plans: "
               << (allow_evaluate_tool_in_plans ? "true" : "false") << "\n";
+    std::cout << "allow_evaluate_operand_binding: "
+              << (allow_evaluate_operand_binding ? "true" : "false") << "\n";
     std::cout << "wq                  : " << wq << "\n";
     std::cout << "wd                  : " << wd << "\n";
     std::cout << "wt                  : " << wt << "\n";

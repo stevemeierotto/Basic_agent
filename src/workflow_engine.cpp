@@ -35,6 +35,7 @@
 #include "../include/grag_scorer.h"
 #include "../include/logger.h"
 #include "../include/retrieval_step_query.h"
+#include "../include/evaluate_step_operands.h"
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -1143,7 +1144,7 @@ StepResult WorkflowEngine::executeStep(const PlanStep& step,
         try {
             switch (step.type) {
                 case StepType::TOOL:
-                    currentAttempt = executeTool(step);
+                    currentAttempt = executeTool(step, context);
                     break;
                 case StepType::RETRIEVAL:
                     currentAttempt = executeRetrieval(step, planId, context);
@@ -1264,7 +1265,8 @@ std::future<StepResult> WorkflowEngine::executeStepAsync(const PlanStep& step,
     });
 }
 
-StepResult WorkflowEngine::executeTool(const PlanStep& step) {
+StepResult WorkflowEngine::executeTool(const PlanStep& step,
+                                       const StepExecutionContext& context) {
     StepResult result;
     try {
         if (!toolRegistry_) {
@@ -1318,6 +1320,36 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step) {
         }
 
         nlohmann::json toolArgs = extractToolArgs(step.payload);
+        nlohmann::json operandProvenance = nlohmann::json::object();
+        if (toolName == "evaluate") {
+            const bool allowBinding =
+                config_ && config_->allow_evaluate_operand_binding;
+            std::vector<EvaluateStepOperands::PriorStepView> prior_views;
+            prior_views.reserve(context.prior_steps.size());
+            for (const auto& prior : context.prior_steps) {
+                prior_views.push_back(
+                    {prior.step_id, prior.step_type, prior.result, prior.tool_name});
+            }
+            // Resolve against the plan step (refs live on payload.operations).
+            std::string resolve_error;
+            const auto resolved = EvaluateStepOperands::resolveEffectiveOperations(
+                step, prior_views, allowBinding, resolve_error);
+            if (!resolve_error.empty() || resolved.operations.empty()) {
+                result.success = false;
+                result.error_message =
+                    resolve_error.empty() ? "evaluate operand resolution failed"
+                                          : ("evaluate operand resolution failed: "
+                                             + resolve_error);
+                result.data = {
+                    {"status", "error"},
+                    {"error_message", result.error_message},
+                    {"tool", toolName},
+                };
+                return result;
+            }
+            toolArgs["operations"] = resolved.operations;
+            operandProvenance = EvaluateStepOperands::provenanceToJson(resolved);
+        }
         if (!toolArgs.contains("confirmed")) {
             toolArgs["confirmed"] = true;
         }
@@ -1354,6 +1386,16 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step) {
                 {"authorized", true},
                 {"policy", "evaluate_only"},
             };
+            if (!operandProvenance.is_null() && operandProvenance.is_object()) {
+                if (operandProvenance.contains("operand_resolution")) {
+                    toolOutput["operand_resolution"] =
+                        operandProvenance["operand_resolution"];
+                }
+                toolOutput["inputs_include_model_extracted"] =
+                    operandProvenance.value("inputs_include_model_extracted", false);
+                toolOutput["operand_binding_used"] =
+                    operandProvenance.value("used_binding", false);
+            }
         }
 
         if (toolOutput.contains("status") && toolOutput["status"].is_string()) {

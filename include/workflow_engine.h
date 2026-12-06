@@ -119,7 +119,8 @@ public:
                                                      const StepExecutionContext& context = {});
 
 private:
-    StepResult executeTool(const PlanStep& step);
+    StepResult executeTool(const PlanStep& step,
+                           const StepExecutionContext& context = {});
     StepResult executeRetrieval(const PlanStep& step,
                                 const std::string& planId,
                                 const StepExecutionContext& context);
