@@ -161,6 +161,29 @@ static void cognatePlanRecordFromPlan(const Plan& plan, MemoryRepository::Cognat
     record.updated_at = plan.updated_at_ms;
 }
 
+static std::string planStepToolName(const PlanStep& step) {
+    if (step.payload.is_object()) {
+        if (step.payload.contains("tool") && step.payload["tool"].is_string()) {
+            return step.payload["tool"].get<std::string>();
+        }
+        if (step.payload.contains("tool_name") && step.payload["tool_name"].is_string()) {
+            return step.payload["tool_name"].get<std::string>();
+        }
+    }
+    if (step.tool.is_string()) {
+        return step.tool.get<std::string>();
+    }
+    if (step.tool.is_object()) {
+        if (step.tool.contains("tool") && step.tool["tool"].is_string()) {
+            return step.tool["tool"].get<std::string>();
+        }
+        if (step.tool.contains("tool_name") && step.tool["tool_name"].is_string()) {
+            return step.tool["tool_name"].get<std::string>();
+        }
+    }
+    return {};
+}
+
 static StepExecutionContext buildStepExecutionContext(const Plan& plan, Memory* memory) {
     StepExecutionContext ctx;
     auto [cleanGoal, _] = splitPlanReuseInjection(plan.goal);
@@ -173,7 +196,9 @@ static StepExecutionContext buildStepExecutionContext(const Plan& plan, Memory* 
             step.step_id,
             static_cast<int>(step.type),
             step.description,
-            step.result
+            step.result,
+            step.depends_on,
+            planStepToolName(step)
         });
     }
     if (memory && plan.experience_capture_present

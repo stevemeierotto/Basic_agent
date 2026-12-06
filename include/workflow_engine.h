@@ -52,6 +52,10 @@ struct PriorStepContext {
     int step_type = 0;
     std::string description;
     nlohmann::json result;
+    /** Declared dependencies from the source plan; used for transitive delivery scope. */
+    std::vector<std::string> depends_on;
+    /** Resolved TOOL name; empty for non-TOOL steps. */
+    std::string tool_name;
 };
 
 struct StepExecutionContext {

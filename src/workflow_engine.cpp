@@ -41,6 +41,8 @@
 #include <sstream>
 #include <cstdlib>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Thoth {
 
@@ -484,6 +486,144 @@ bool priorRetrievalContainsToken(const std::vector<PriorStepContext>& priorSteps
 }
 
 /**
+ * Successful evaluate records delivered to a dependent LLM step.
+ * Records are atomic: each is either full or omitted, never text-truncated.
+ */
+struct ComputationProvenance {
+    nlohmann::json included = nlohmann::json::array();
+    std::string delivery = "none";
+};
+
+std::unordered_set<std::string> dependencyClosure(
+    const PlanStep& consumer,
+    const std::vector<PriorStepContext>& priorSteps) {
+    std::unordered_map<std::string, const PriorStepContext*> byId;
+    for (const auto& prior : priorSteps) {
+        byId[prior.step_id] = &prior;
+    }
+
+    std::unordered_set<std::string> closure;
+    std::vector<std::string> pending(consumer.depends_on.begin(), consumer.depends_on.end());
+    while (!pending.empty()) {
+        std::string id = std::move(pending.back());
+        pending.pop_back();
+        if (!closure.insert(id).second) {
+            continue;
+        }
+        const auto it = byId.find(id);
+        if (it == byId.end()) {
+            continue;
+        }
+        for (const auto& dependency : it->second->depends_on) {
+            pending.push_back(dependency);
+        }
+    }
+    return closure;
+}
+
+std::string buildVerifiedComputationsSection(
+    const PlanStep& consumer,
+    const std::vector<PriorStepContext>& priorSteps,
+    std::size_t remainingBudget,
+    ComputationProvenance& provenance) {
+    provenance.included = nlohmann::json::array();
+    provenance.delivery = "none";
+
+    const auto closure = dependencyClosure(consumer, priorSteps);
+    struct Candidate {
+        std::string step_id;
+        nlohmann::json record;
+        std::string serialized;
+        std::string content_sha;
+    };
+    std::vector<Candidate> candidates;
+    for (const auto& prior : priorSteps) {
+        if (closure.find(prior.step_id) == closure.end()
+            || static_cast<StepType>(prior.step_type) != StepType::TOOL
+            || prior.tool_name != "evaluate"
+            || !prior.result.is_object()
+            || prior.result.value("status", "") != "success"
+            || !prior.result.contains("goal_plan_authorization")
+            || !prior.result["goal_plan_authorization"].is_object()
+            || !prior.result["goal_plan_authorization"].value("authorized", false)
+            || prior.result["goal_plan_authorization"].value("policy", "")
+                != "evaluate_only"
+            || !prior.result.contains("data")
+            || !prior.result["data"].is_object()) {
+            continue;
+        }
+        const auto& data = prior.result["data"];
+        if (data.value("kind", "") != "framework_computation"
+            || !data.contains("ops")
+            || !data["ops"].is_array()) {
+            continue;
+        }
+
+        nlohmann::json record = {
+            {"source_step_id", prior.step_id},
+            {"kind", "framework_computation"},
+            {"verification_scope",
+             data.value("verification_scope", "arithmetic_comparison_boolean_only")},
+            {"disclaimer",
+             data.value(
+                 "disclaimer",
+                 "Results verify only the supplied operations; operand provenance and "
+                 "domain interpretation are not independently verified.")},
+            {"operations", data["ops"]},
+        };
+        const std::string serialized = record.dump();
+        candidates.push_back(
+            {prior.step_id, record, serialized, Thoth::sha256Hex(serialized)});
+    }
+    if (candidates.empty()) {
+        return {};
+    }
+
+    static constexpr const char* kHeader =
+        "[Verified computations — deterministic framework]\n"
+        "These records reproduce deterministic operations on caller-supplied operands. "
+        "They do not independently verify operand provenance, document identity, or "
+        "domain/policy interpretation.\n\n";
+    const std::size_t headerBytes = std::char_traits<char>::length(kHeader);
+    bool anyFull = false;
+    bool anyOmitted = false;
+    std::ostringstream body;
+    std::size_t used = headerBytes;
+
+    for (const auto& candidate : candidates) {
+        const std::string prefix =
+            std::string("--- computation_step:") + candidate.step_id + " ---\n";
+        const std::string piece = prefix + candidate.serialized + "\n\n";
+        const bool fits = remainingBudget >= headerBytes
+            && used + piece.size() <= remainingBudget;
+        provenance.included.push_back({
+            {"type", "framework_computation"},
+            {"source_step_id", candidate.step_id},
+            {"content_sha256", candidate.content_sha},
+            {"verification_scope",
+             candidate.record.value("verification_scope", "")},
+            {"delivery", fits ? "full" : "omitted"},
+            {"source_chars", static_cast<int>(candidate.serialized.size())},
+            {"delivered_chars", fits ? static_cast<int>(candidate.serialized.size()) : 0},
+        });
+        if (fits) {
+            body << piece;
+            used += piece.size();
+            anyFull = true;
+        } else {
+            anyOmitted = true;
+        }
+    }
+
+    if (!anyFull) {
+        provenance.delivery = "omitted";
+        return {};
+    }
+    provenance.delivery = anyOmitted ? "partial" : "full";
+    return std::string(kHeader) + body.str();
+}
+
+/**
  * Prior in-episode LLM conclusions for later LLM synthesis.
  * Evidence budget is never reduced for this section. Empty text when there are
  * no candidates or none fit — preserves byte-identical single-LLM prompts.
@@ -758,6 +898,7 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
                                     std::vector<std::string>* includedContentSha256Out,
                                     SynthesisExperienceAudit* experienceAuditOut,
                                     nlohmann::json* includedEvidenceOut,
+                                    ComputationProvenance* computationOut,
                                     IntermediateConclusionProvenance* intermediateOut,
                                     nlohmann::json* predecessorLineageProvOut) {
     std::string goal = context.goal;
@@ -811,13 +952,26 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     const std::string taskFooterText = taskFooterPart.str();
     const std::size_t baseBytes = goalText.size() + retrievedText.size() + taskFooterText.size();
 
-    // Leftover after fresh retrieval: in-plan intermediate conclusions first
-    // (existing priority), then truncatable predecessor lineage, then experience.
-    IntermediateConclusionProvenance intermediateProv;
+    // Leftover after fresh retrieval: dependency-scoped framework computations
+    // first, then existing intermediate conclusions / checkpoint / lineage / experience.
+    // Computation records are atomic (full or omitted), never misleadingly truncated.
     const std::size_t remainingAfterBase =
         (maxContext > baseBytes) ? (maxContext - baseBytes) : 0;
+    ComputationProvenance computationProv;
+    const std::string computationText = buildVerifiedComputationsSection(
+        step, context.prior_steps, remainingAfterBase, computationProv);
+    if (computationOut) {
+        *computationOut = computationProv;
+    }
+
+    const std::size_t remainingAfterComputation =
+        (remainingAfterBase > computationText.size())
+            ? (remainingAfterBase - computationText.size())
+            : 0;
+
+    IntermediateConclusionProvenance intermediateProv;
     const std::string intermediateText = buildPriorIntermediateConclusionsSection(
-        context.prior_steps, remainingAfterBase, intermediateProv);
+        context.prior_steps, remainingAfterComputation, intermediateProv);
     if (intermediateOut) {
         *intermediateOut = intermediateProv;
     }
@@ -927,8 +1081,8 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     }
 
     std::ostringstream prompt;
-    prompt << goalText << retrievedText << intermediateText << checkpointText << lineageText
-           << experienceText << taskFooterText;
+    prompt << goalText << retrievedText << computationText << intermediateText << checkpointText
+           << lineageText << experienceText << taskFooterText;
     return prompt.str();
 }
 
@@ -1191,6 +1345,16 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step) {
         }
 
         nlohmann::json toolOutput = toolRegistry_->executeTool(toolName, toolArgs);
+        if (evaluateOnly && toolName == "evaluate"
+            && toolOutput.value("status", "") == "success") {
+            // Durable evidence that this result passed Stage 2 goal-plan dispatch.
+            // Stage 3 will not deliver direct-registry or forged legacy successes
+            // that lack this authorization provenance.
+            toolOutput["goal_plan_authorization"] = {
+                {"authorized", true},
+                {"policy", "evaluate_only"},
+            };
+        }
 
         if (toolOutput.contains("status") && toolOutput["status"].is_string()) {
             std::string status = toolOutput["status"];
@@ -1432,6 +1596,7 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
         std::vector<std::string> includedContentSha256;
         nlohmann::json includedEvidence = nlohmann::json::array();
         SynthesisExperienceAudit experienceAudit;
+        ComputationProvenance computationProv;
         IntermediateConclusionProvenance intermediateProv;
         nlohmann::json lineageProv;
         const std::string prompt = buildLLMSynthesisPrompt(
@@ -1444,6 +1609,7 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
             &includedContentSha256,
             &experienceAudit,
             &includedEvidence,
+            &computationProv,
             &intermediateProv,
             &lineageProv);
         if (prompt.empty()) {
@@ -1483,6 +1649,8 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
                 {"cm1_included_content_sha256", includedContentSha256},
                 {"cm1_included_in_synthesis_available", true},
                 {"included_evidence", includedEvidence},
+                {"included_computations", computationProv.included},
+                {"computations_delivery", computationProv.delivery},
                 {"included_intermediate_conclusions", intermediateProv.included},
                 {"intermediate_conclusions_delivery", intermediateProv.delivery},
                 {"intermediate_conclusions_truncated", intermediateProv.truncated},
@@ -1563,6 +1731,8 @@ StepResult WorkflowEngine::executeLLM(const PlanStep& step,
             {"cm1_included_content_sha256", includedContentSha256},
             {"cm1_included_in_synthesis_available", true},
             {"included_evidence", includedEvidence},
+            {"included_computations", computationProv.included},
+            {"computations_delivery", computationProv.delivery},
             {"included_intermediate_conclusions", intermediateProv.included},
             {"intermediate_conclusions_delivery", intermediateProv.delivery},
             {"intermediate_conclusions_truncated", intermediateProv.truncated},
