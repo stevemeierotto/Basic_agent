@@ -214,8 +214,15 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
             retry += "A required field is missing or invalid. Return a new JSON plan with a nonempty "
                      "description on every step, a nonempty retrieval query, and depends_on on each LLM step. ";
             if (evaluateOnly) {
-                retry += "evaluate TOOL steps (if any) must use literal operands and be listed in the "
-                         "consuming LLM depends_on. Do not emit other TOOL or NODE steps. ";
+                if (allow_operand_binding) {
+                    retry += "evaluate TOOL steps (if any) may use Goal literal operands or framework_op "
+                             "refs to a prior evaluate op_id listed in depends_on (unique operation ids "
+                             "required), and must be listed in the consuming LLM depends_on. "
+                             "Do not emit other TOOL or NODE steps. ";
+                } else {
+                    retry += "evaluate TOOL steps (if any) must use literal operands and be listed in the "
+                             "consuming LLM depends_on. Do not emit other TOOL or NODE steps. ";
+                }
             } else {
                 retry += "Do not emit TOOL or NODE steps. ";
             }
