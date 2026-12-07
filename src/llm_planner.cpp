@@ -228,11 +228,15 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
     if (intentMode) {
         const char* envelopeHint = allow_operand_binding
             ? "Return one Bid envelope only: {\"abstain\":true} or "
-              "{\"abstain\":false,\"operations\":[...]} with unique op ids. "
-              "Args may be Goal literals or batch_op refs to earlier op ids in the same array. "
+              "{\"abstain\":false,\"operations\":[...]} with unique op ids for arithmetic, "
+              "comparison, or Boolean evaluate ops. "
+              "Args may be bare Goal-literal JSON numbers/booleans (not strings; not "
+              "{\"kind\":\"literal\",...}) or batch_op refs to earlier op ids in the same array. "
               "Do not emit a plan array, steps, or framework_op. Do not invent operands."
             : "Return one Bid envelope only: {\"abstain\":true} or "
-              "{\"abstain\":false,\"operations\":[...]} with Goal-literal JSON number/boolean args. "
+              "{\"abstain\":false,\"operations\":[...]} with arithmetic, comparison, or Boolean "
+              "evaluate ops and bare Goal-literal JSON number/boolean args "
+              "(not strings; not {\"kind\":\"literal\",...}). "
               "Do not emit a plan array, steps, batch_op, or framework_op. Do not invent operands.";
         std::string retry = prompt + "\n\nERROR: " + validation_reason + ". ";
         switch (failure) {
