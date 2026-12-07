@@ -1,7 +1,8 @@
 /*
  * Copyright (c) 2026 Steve Meierotto
  *
- * Thoth — Stage 4b.1 evaluate operand resolution (literals + framework_op refs)
+ * Thoth — Stage 4b.1 evaluate operand resolution
+ * (literals + cross-step framework_op + named intra-batch batch_op pass-through)
  *
  * Licensed under the MIT License (see LICENSE in the project root)
  */
@@ -24,8 +25,10 @@ namespace EvaluateStepOperands {
 
 inline constexpr const char* kKindGoalLiteral = "goal_literal";
 inline constexpr const char* kKindFrameworkVerified = "framework_verified";
+inline constexpr const char* kKindIntraBatch = "intra_batch";
 inline constexpr const char* kKindModelExtracted = "model_extracted";  // 4b.2 reserved
 inline constexpr const char* kRefKindFrameworkOp = "framework_op";
+inline constexpr const char* kRefKindBatchOp = "batch_op";
 inline constexpr const char* kRefKindLlmExtract = "llm_extract";  // rejected in 4b.1
 
 /** Minimal prior-step view for evaluate operand resolution. */
@@ -185,8 +188,9 @@ inline const nlohmann::json* findOpById(const nlohmann::json& ops,
 /**
  * Plan-time operand validation.
  * allow_binding=false: Stage 4a literal-only (objects rejected).
- * allow_binding=true: literals XOR framework_op refs; unique op ids; explicit deps;
- * framework_op from_step must be an evaluate TOOL whose payload declares the op_id.
+ * allow_binding=true: literals XOR framework_op XOR batch_op refs; unique op ids;
+ * framework_op from_step must be an evaluate TOOL whose payload declares the op_id;
+ * batch_op op_id must name an earlier op in the same operations array.
  */
 inline bool validateEvaluateOperandFields(const Plan& plan,
                                           bool allow_binding,
@@ -211,12 +215,17 @@ inline bool validateEvaluateOperandFields(const Plan& plan,
                 return false;
             }
         }
-        for (const auto& op : *operations) {
+        std::unordered_map<std::string, std::size_t> id_to_index;
+        for (std::size_t oi = 0; oi < operations->size(); ++oi) {
+            const auto& op = (*operations)[oi];
             if (!op.is_object() || !op.contains("args") || !op["args"].is_array()) {
                 reason = "evaluate TOOL step '" + step.step_id
                     + "' operations require an args array of literal JSON numbers or "
                       "booleans";
                 return false;
+            }
+            if (allow_binding && op.contains("id") && op["id"].is_string()) {
+                id_to_index[trimCopy(op["id"].get<std::string>())] = oi;
             }
             for (const auto& arg : op["args"]) {
                 if (isLiteralOperand(arg)) {
@@ -230,21 +239,8 @@ inline bool validateEvaluateOperandFields(const Plan& plan,
                 }
                 if (!isOperandRef(arg)) {
                     reason = "evaluate TOOL step '" + step.step_id
-                        + "' operands must be JSON numbers/booleans or framework_op refs";
-                    return false;
-                }
-                for (auto it = arg.begin(); it != arg.end(); ++it) {
-                    if (it.key() != "from_step" && it.key() != "kind" && it.key() != "op_id"
-                        && it.key() != "field") {
-                        reason = "evaluate TOOL step '" + step.step_id
-                            + "' operand ref has unsupported field '" + it.key() + "'";
-                        return false;
-                    }
-                }
-                if (!arg.contains("from_step") || !arg["from_step"].is_string()
-                    || trimCopy(arg["from_step"].get<std::string>()).empty()) {
-                    reason = "evaluate TOOL step '" + step.step_id
-                        + "' operand ref requires nonempty from_step";
+                        + "' operands must be JSON numbers/booleans or "
+                          "framework_op/batch_op refs";
                     return false;
                 }
                 if (!arg.contains("kind") || !arg["kind"].is_string()) {
@@ -258,9 +254,61 @@ inline bool validateEvaluateOperandFields(const Plan& plan,
                         + "' llm_extract operand refs are not enabled (Stage 4b.2)";
                     return false;
                 }
+                if (kind == kRefKindBatchOp) {
+                    for (auto it = arg.begin(); it != arg.end(); ++it) {
+                        if (it.key() != "kind" && it.key() != "op_id" && it.key() != "field") {
+                            reason = "evaluate TOOL step '" + step.step_id
+                                + "' batch_op ref has unsupported field '" + it.key() + "'";
+                            return false;
+                        }
+                    }
+                    if (!arg.contains("op_id") || !arg["op_id"].is_string()
+                        || trimCopy(arg["op_id"].get<std::string>()).empty()) {
+                        reason = "evaluate TOOL step '" + step.step_id
+                            + "' batch_op ref requires nonempty op_id";
+                        return false;
+                    }
+                    if (arg.contains("field")) {
+                        if (!arg["field"].is_string()
+                            || arg["field"].get<std::string>() != "result") {
+                            reason = "evaluate TOOL step '" + step.step_id
+                                + "' batch_op field must be \"result\"";
+                            return false;
+                        }
+                    }
+                    const std::string op_id = trimCopy(arg["op_id"].get<std::string>());
+                    const auto it = id_to_index.find(op_id);
+                    if (it == id_to_index.end()) {
+                        reason = "evaluate TOOL step '" + step.step_id
+                            + "' batch_op op_id '" + op_id
+                            + "' does not name an earlier operation in the same batch";
+                        return false;
+                    }
+                    if (it->second >= oi) {
+                        reason = "evaluate TOOL step '" + step.step_id
+                            + "' batch_op op_id '" + op_id
+                            + "' must reference a strictly earlier operation";
+                        return false;
+                    }
+                    continue;
+                }
                 if (kind != kRefKindFrameworkOp) {
                     reason = "evaluate TOOL step '" + step.step_id
                         + "' unsupported operand ref kind '" + kind + "'";
+                    return false;
+                }
+                for (auto it = arg.begin(); it != arg.end(); ++it) {
+                    if (it.key() != "from_step" && it.key() != "kind" && it.key() != "op_id"
+                        && it.key() != "field") {
+                        reason = "evaluate TOOL step '" + step.step_id
+                            + "' operand ref has unsupported field '" + it.key() + "'";
+                        return false;
+                    }
+                }
+                if (!arg.contains("from_step") || !arg["from_step"].is_string()
+                    || trimCopy(arg["from_step"].get<std::string>()).empty()) {
+                    reason = "evaluate TOOL step '" + step.step_id
+                        + "' framework_op ref requires nonempty from_step";
                     return false;
                 }
                 if (!arg.contains("op_id") || !arg["op_id"].is_string()
@@ -377,7 +425,11 @@ inline nlohmann::json lineageFromPriorOp(const PriorStepView& prior,
 }
 
 /**
- * Resolve evaluate payload operations to literal args only.
+ * Resolve evaluate payload operations for EvaluateTool.
+ * - Literals pass through.
+ * - framework_op → literal from authorized prior evaluate (cross-step).
+ * - batch_op → pass-through ref; EvaluateTool resolves in the same left-to-right
+ *   arithmetic pass (no duplicated math / no double execution).
  * When allow_binding is false, any ref fails closed.
  */
 inline EffectiveOperations resolveEffectiveOperations(
@@ -448,20 +500,66 @@ inline EffectiveOperations resolveEffectiveOperations(
                 error_out = "operand binding is disabled";
                 return EffectiveOperations{};
             }
-
+            if (!arg.contains("kind") || !arg["kind"].is_string()) {
+                error_out = "operand ref missing kind";
+                return EffectiveOperations{};
+            }
+            const std::string kind = arg["kind"].get<std::string>();
             out.used_binding = true;
+
+            if (kind == kRefKindBatchOp) {
+                for (auto it = arg.begin(); it != arg.end(); ++it) {
+                    if (it.key() != "kind" && it.key() != "op_id" && it.key() != "field") {
+                        error_out = "batch_op ref has unsupported field '" + it.key() + "'";
+                        return EffectiveOperations{};
+                    }
+                }
+                if (!arg.contains("op_id") || !arg["op_id"].is_string()
+                    || trimCopy(arg["op_id"].get<std::string>()).empty()) {
+                    error_out = "batch_op ref requires nonempty op_id";
+                    return EffectiveOperations{};
+                }
+                if (arg.contains("field") && arg["field"].is_string()
+                    && arg["field"].get<std::string>() != "result") {
+                    error_out = "batch_op field must be result";
+                    return EffectiveOperations{};
+                }
+                const std::string op_id = trimCopy(arg["op_id"].get<std::string>());
+                // Pass through for single-pass resolution inside EvaluateTool.
+                nlohmann::json passed = {
+                    {"kind", kRefKindBatchOp},
+                    {"op_id", op_id},
+                    {"field", "result"},
+                };
+                args_out.push_back(passed);
+                resolution["source_kind"] = kKindIntraBatch;
+                resolution["source_step_id"] = evaluate_step.step_id;
+                resolution["selector"] = {
+                    {"kind", kRefKindBatchOp},
+                    {"op_id", op_id},
+                    {"field", "result"},
+                };
+                resolution["lineage"] = nlohmann::json::array({
+                    {{"source_kind", kKindIntraBatch},
+                     {"op_id", op_id},
+                     {"source_step_id", evaluate_step.step_id}},
+                });
+                // value filled after EvaluateTool succeeds (see fillIntraBatchResolutionValues)
+                out.operand_resolution.push_back(resolution);
+                continue;
+            }
+
+            if (kind != kRefKindFrameworkOp) {
+                error_out = "unsupported operand ref kind '" + kind + "'";
+                return EffectiveOperations{};
+            }
             if (!arg.contains("from_step") || !arg["from_step"].is_string()) {
-                error_out = "operand ref missing from_step";
+                error_out = "framework_op ref missing from_step";
                 return EffectiveOperations{};
             }
             const std::string from = trimCopy(arg["from_step"].get<std::string>());
             if (dep_set.find(from) == dep_set.end()) {
                 error_out = "from_step '" + from + "' not in depends_on";
-                return EffectiveOperations{};
-            }
-            if (!arg.contains("kind") || !arg["kind"].is_string()
-                || arg["kind"].get<std::string>() != kRefKindFrameworkOp) {
-                error_out = "only framework_op refs are supported in Stage 4b.1";
                 return EffectiveOperations{};
             }
             if (!arg.contains("op_id") || !arg["op_id"].is_string()
@@ -535,6 +633,48 @@ inline EffectiveOperations resolveEffectiveOperations(
         out.operations.push_back(op_out);
     }
     return out;
+}
+
+/** After EvaluateTool success, fill operand_resolution.value for intra-batch refs. */
+inline void fillIntraBatchResolutionValues(nlohmann::json& operand_resolution,
+                                           const nlohmann::json& tool_output) {
+    if (!operand_resolution.is_array() || !tool_output.is_object()) {
+        return;
+    }
+    if (!tool_output.contains("data") || !tool_output["data"].is_object()
+        || !tool_output["data"].contains("ops") || !tool_output["data"]["ops"].is_array()) {
+        return;
+    }
+    const auto& ops = tool_output["data"]["ops"];
+    for (auto& entry : operand_resolution) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        if (entry.value("source_kind", "") != kKindIntraBatch) {
+            continue;
+        }
+        if (!entry.contains("selector") || !entry["selector"].is_object()) {
+            continue;
+        }
+        const auto& sel = entry["selector"];
+        if (sel.value("kind", "") != kRefKindBatchOp || !sel.contains("op_id")
+            || !sel["op_id"].is_string()) {
+            continue;
+        }
+        const std::string want = trimCopy(sel["op_id"].get<std::string>());
+        for (const auto& op : ops) {
+            if (!op.is_object() || !op.contains("id") || !op["id"].is_string()) {
+                continue;
+            }
+            if (trimCopy(op["id"].get<std::string>()) != want) {
+                continue;
+            }
+            if (op.contains("result")) {
+                entry["value"] = op["result"];
+            }
+            break;
+        }
+    }
 }
 
 inline nlohmann::json provenanceToJson(const EffectiveOperations& eff) {

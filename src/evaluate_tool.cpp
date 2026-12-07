@@ -12,6 +12,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -63,6 +64,74 @@ bool parseBool(const nlohmann::json& arg, bool& out, std::string& err) {
     return false;
 }
 
+bool isFiniteLiteral(const nlohmann::json& arg) {
+    if (arg.is_boolean()) {
+        return true;
+    }
+    if (!arg.is_number()) {
+        return false;
+    }
+    if (arg.is_number_float()) {
+        return std::isfinite(arg.get<double>());
+    }
+    return true;
+}
+
+/**
+ * Resolve one arg to a JSON number/boolean.
+ * Named intra-batch refs ({kind:batch_op,op_id,field:result}) read earlier results
+ * from this same EvaluateTool pass — arithmetic is not duplicated or re-run.
+ */
+bool resolveEvaluateArg(const nlohmann::json& arg,
+                        const std::unordered_map<std::string, nlohmann::json>& prior_by_id,
+                        bool allow_intra_batch_refs,
+                        nlohmann::json& out,
+                        std::string& err) {
+    if (isFiniteLiteral(arg)) {
+        out = arg;
+        return true;
+    }
+    if (!arg.is_object()) {
+        err = "operand must be a JSON number or boolean";
+        return false;
+    }
+    for (auto it = arg.begin(); it != arg.end(); ++it) {
+        if (it.key() != "kind" && it.key() != "op_id" && it.key() != "field") {
+            err = "batch_op ref has unsupported field '" + it.key() + "'";
+            return false;
+        }
+    }
+    if (!arg.contains("kind") || !arg["kind"].is_string()
+        || arg["kind"].get<std::string>() != "batch_op") {
+        err = "non-literal evaluate args must be batch_op refs";
+        return false;
+    }
+    if (!allow_intra_batch_refs) {
+        err = "batch_op refs require allow_intra_batch_refs "
+              "(operand binding must be enabled on the goal path)";
+        return false;
+    }
+    if (!arg.contains("op_id") || !arg["op_id"].is_string()
+        || arg["op_id"].get<std::string>().empty()) {
+        err = "batch_op ref requires nonempty op_id";
+        return false;
+    }
+    if (arg.contains("field")
+        && (!arg["field"].is_string() || arg["field"].get<std::string>() != "result")) {
+        err = "batch_op field must be \"result\"";
+        return false;
+    }
+    const std::string id = arg["op_id"].get<std::string>();
+    const auto found = prior_by_id.find(id);
+    if (found == prior_by_id.end()) {
+        err = "batch_op op_id '" + id
+            + "' does not name an earlier operation result in this batch";
+        return false;
+    }
+    out = found->second;
+    return true;
+}
+
 /** Stable decimal rendering for prompt/trajectory consumers. */
 std::string formatNumber(double v) {
     std::ostringstream oss;
@@ -105,6 +174,14 @@ nlohmann::json EvaluateTool::input_schema() const {
                     "required": ["op", "args"],
                     "additionalProperties": false
                 }
+            },
+            "allow_intra_batch_refs": {
+                "type": "boolean",
+                "description": "When true, named batch_op refs may appear in args. Only WorkflowEngine sets this when operand binding is enabled; default false."
+            },
+            "confirmed": {
+                "type": "boolean",
+                "description": "Optional confirmation flag ignored by evaluate."
             }
         },
         "required": ["operations"],
@@ -120,15 +197,20 @@ nlohmann::json EvaluateTool::execute(const nlohmann::json& input) const {
         if (!input.contains("operations")) {
             return errorResult("missing required field 'operations'");
         }
-        // WorkflowEngine / ToolRegistry may inject confirmed for the shared
-        // confirmation protocol; evaluate ignores it. Reject any other keys.
+        // WorkflowEngine may inject confirmed and allow_intra_batch_refs.
+        // Default-off: batch_op refs require allow_intra_batch_refs=true (set only
+        // when Config::allow_evaluate_operand_binding is ON on the goal path).
         for (auto it = input.begin(); it != input.end(); ++it) {
-            if (it.key() != "operations" && it.key() != "confirmed") {
+            if (it.key() != "operations" && it.key() != "confirmed"
+                && it.key() != "allow_intra_batch_refs") {
                 return errorResult(
                     "unexpected fields in input (only 'operations' allowed; "
-                    "optional 'confirmed' ignored)");
+                    "optional 'confirmed' / 'allow_intra_batch_refs')");
             }
         }
+        const bool allow_intra_batch_refs =
+            input.contains("allow_intra_batch_refs") && input["allow_intra_batch_refs"].is_boolean()
+            && input["allow_intra_batch_refs"].get<bool>();
         const auto& ops = input["operations"];
         if (!ops.is_array()) {
             return errorResult("'operations' must be an array");
@@ -141,6 +223,7 @@ nlohmann::json EvaluateTool::execute(const nlohmann::json& input) const {
         }
 
         nlohmann::json results = nlohmann::json::array();
+        std::unordered_map<std::string, nlohmann::json> prior_by_id;
         for (std::size_t i = 0; i < ops.size(); ++i) {
             const auto& item = ops[i];
             if (!item.is_object()) {
@@ -163,7 +246,19 @@ nlohmann::json EvaluateTool::execute(const nlohmann::json& input) const {
             }
 
             const std::string op = item["op"].get<std::string>();
-            const auto& args = item["args"];
+            const auto& args_in = item["args"];
+            nlohmann::json args = nlohmann::json::array();
+            for (std::size_t ai = 0; ai < args_in.size(); ++ai) {
+                nlohmann::json lit;
+                std::string err;
+                if (!resolveEvaluateArg(args_in[ai], prior_by_id, allow_intra_batch_refs, lit,
+                                        err)) {
+                    return errorResult("operations[" + std::to_string(i) + "].args["
+                                       + std::to_string(ai) + "]: " + err);
+                }
+                args.push_back(std::move(lit));
+            }
+
             nlohmann::json entry = nlohmann::json::object();
             if (item.contains("id")) {
                 entry["id"] = item["id"];
@@ -257,6 +352,17 @@ nlohmann::json EvaluateTool::execute(const nlohmann::json& input) const {
             } else {
                 return errorResult("operations[" + std::to_string(i) + "]: unsupported op '"
                                    + op + "'");
+            }
+
+            if (item.contains("id") && item["id"].is_string()) {
+                const std::string id = item["id"].get<std::string>();
+                if (!id.empty()) {
+                    if (prior_by_id.count(id)) {
+                        return errorResult("operations[" + std::to_string(i)
+                                           + "]: duplicate operation id '" + id + "'");
+                    }
+                    prior_by_id[id] = entry["result"];
+                }
             }
 
             results.push_back(std::move(entry));

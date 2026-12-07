@@ -16,6 +16,11 @@
  * @brief Bounded deterministic computation: arithmetic, comparisons, Booleans.
  *
  * Batch is atomic: any invalid operation fails the entire call with status=error.
+ * Args are JSON literals by default. Named intra-batch refs
+ * {kind:batch_op,op_id,field:result} are accepted only when the caller sets
+ * allow_intra_batch_refs=true (WorkflowEngine does so iff operand binding is ON).
+ * Refs resolve in the same left-to-right pass (no second arithmetic engine).
+ * Cross-step framework_op is resolved before the tool.
  * Registered for ToolRegistry execution; not advertised in chat/planner prompts (Stage 1).
  */
 class EvaluateTool : public ITool {

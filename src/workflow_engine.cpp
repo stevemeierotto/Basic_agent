@@ -1349,6 +1349,11 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step,
             }
             toolArgs["operations"] = resolved.operations;
             operandProvenance = EvaluateStepOperands::provenanceToJson(resolved);
+            // Default-off policy: only the binding-enabled goal path may authorize
+            // named intra-batch refs inside EvaluateTool (blocks direct registry bypass).
+            if (allowBinding) {
+                toolArgs["allow_intra_batch_refs"] = true;
+            }
         }
         if (!toolArgs.contains("confirmed")) {
             toolArgs["confirmed"] = true;
@@ -1388,6 +1393,8 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step,
             };
             if (!operandProvenance.is_null() && operandProvenance.is_object()) {
                 if (operandProvenance.contains("operand_resolution")) {
+                    EvaluateStepOperands::fillIntraBatchResolutionValues(
+                        operandProvenance["operand_resolution"], toolOutput);
                     toolOutput["operand_resolution"] =
                         operandProvenance["operand_resolution"];
                 }

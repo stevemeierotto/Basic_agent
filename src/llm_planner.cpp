@@ -191,8 +191,9 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
     const char* allowedSteps = evaluateOnly
         ? (allow_operand_binding
                ? "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
-                 "The only allowed TOOL is evaluate. Operands may be Goal literals or framework_op refs "
-                 "to a prior evaluate op_id listed in depends_on (unique operation ids required). "
+                 "The only allowed TOOL is evaluate. Operands may be Goal literals, framework_op refs "
+                 "to a prior evaluate op_id listed in depends_on, or batch_op refs to an earlier op_id "
+                 "in the same operations array (unique operation ids required). "
                  "Any consuming LLM must list the evaluate step_id in depends_on. Do not emit other TOOL or NODE steps."
                : "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
                  "The only allowed TOOL is evaluate with literal JSON number/boolean operands from the Goal. "
@@ -215,9 +216,10 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
                      "description on every step, a nonempty retrieval query, and depends_on on each LLM step. ";
             if (evaluateOnly) {
                 if (allow_operand_binding) {
-                    retry += "evaluate TOOL steps (if any) may use Goal literal operands or framework_op "
-                             "refs to a prior evaluate op_id listed in depends_on (unique operation ids "
-                             "required), and must be listed in the consuming LLM depends_on. "
+                    retry += "evaluate TOOL steps (if any) may use Goal literal operands, framework_op "
+                             "refs to a prior evaluate op_id listed in depends_on, or batch_op refs to an "
+                             "earlier op_id in the same batch (unique operation ids required), and must be "
+                             "listed in the consuming LLM depends_on. "
                              "Do not emit other TOOL or NODE steps. ";
                 } else {
                     retry += "evaluate TOOL steps (if any) must use literal operands and be listed in the "
