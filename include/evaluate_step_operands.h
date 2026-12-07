@@ -147,10 +147,46 @@ inline bool validateUniqueOpIds(const nlohmann::json& ops,
     return true;
 }
 
+inline const PlanStep* findPlanStepById(const Plan& plan, const std::string& step_id) {
+    for (const auto& s : plan.steps) {
+        if (s.step_id == step_id) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
+/** Locate a unique operation object by id within an operations array (payload or result). */
+inline const nlohmann::json* findOpById(const nlohmann::json& ops,
+                                        const std::string& op_id,
+                                        std::string& err,
+                                        const std::string& source_step) {
+    const nlohmann::json* found = nullptr;
+    for (const auto& op : ops) {
+        if (!op.is_object() || !op.contains("id") || !op["id"].is_string()) {
+            continue;
+        }
+        if (trimCopy(op["id"].get<std::string>()) != op_id) {
+            continue;
+        }
+        if (found) {
+            err = "ambiguous op_id '" + op_id + "' in source '" + source_step + "'";
+            return nullptr;
+        }
+        found = &op;
+    }
+    if (!found) {
+        err = "op_id '" + op_id + "' not found in source '" + source_step + "'";
+        return nullptr;
+    }
+    return found;
+}
+
 /**
  * Plan-time operand validation.
  * allow_binding=false: Stage 4a literal-only (objects rejected).
- * allow_binding=true: literals XOR framework_op refs; unique op ids; explicit deps.
+ * allow_binding=true: literals XOR framework_op refs; unique op ids; explicit deps;
+ * framework_op from_step must be an evaluate TOOL whose payload declares the op_id.
  */
 inline bool validateEvaluateOperandFields(const Plan& plan,
                                           bool allow_binding,
@@ -249,6 +285,30 @@ inline bool validateEvaluateOperandFields(const Plan& plan,
                         + "' must appear in depends_on";
                     return false;
                 }
+                const PlanStep* source = findPlanStepById(plan, from);
+                if (!source) {
+                    reason = "evaluate TOOL step '" + step.step_id
+                        + "' framework_op from_step '" + from + "' does not exist in the plan";
+                    return false;
+                }
+                if (!isEvaluateToolStep(*source)) {
+                    reason = "evaluate TOOL step '" + step.step_id
+                        + "' framework_op from_step '" + from + "' is not an evaluate TOOL";
+                    return false;
+                }
+                const auto* source_ops = operationsArray(source->payload);
+                if (!source_ops) {
+                    reason = "evaluate TOOL step '" + step.step_id
+                        + "' framework_op source '" + from
+                        + "' requires payload.operations";
+                    return false;
+                }
+                const std::string op_id = trimCopy(arg["op_id"].get<std::string>());
+                std::string id_err;
+                if (!findOpById(*source_ops, op_id, id_err, from)) {
+                    reason = "evaluate TOOL step '" + step.step_id + "' " + id_err;
+                    return false;
+                }
             }
         }
     }
@@ -292,31 +352,6 @@ inline bool authorizedFrameworkComputation(const PriorStepView& prior, std::stri
         return false;
     }
     return true;
-}
-
-inline const nlohmann::json* findOpById(const nlohmann::json& ops,
-                                        const std::string& op_id,
-                                        std::string& err,
-                                        const std::string& source_step) {
-    const nlohmann::json* found = nullptr;
-    for (const auto& op : ops) {
-        if (!op.is_object() || !op.contains("id") || !op["id"].is_string()) {
-            continue;
-        }
-        if (trimCopy(op["id"].get<std::string>()) != op_id) {
-            continue;
-        }
-        if (found) {
-            err = "ambiguous op_id '" + op_id + "' in source '" + source_step + "'";
-            return nullptr;
-        }
-        found = &op;
-    }
-    if (!found) {
-        err = "op_id '" + op_id + "' not found in source '" + source_step + "'";
-        return nullptr;
-    }
-    return found;
 }
 
 inline nlohmann::json lineageFromPriorOp(const PriorStepView& prior,
