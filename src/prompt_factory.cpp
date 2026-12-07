@@ -193,6 +193,44 @@ const char* kEvaluateBindingPlanRevisionTemplate =
     "Existing Plan: {{existing_plan}}\n"
     "Failed Step Result: {{failed_step_result}}\n";
 
+/** Stage 2 — computational intent envelope (literals only; no plan topology). */
+const char* kEvaluateIntentScaffoldGenerationTemplate =
+    "Rules:\n"
+    "- Respond with one valid JSON object and no markdown fences.\n"
+    "- Do not emit a plan array, step_id, RETRIEVAL, LLM, TOOL, or depends_on. The framework builds plan structure.\n"
+    "- Emit either {\"abstain\":true} when the Goal has no complete Goal-literal arithmetic to evaluate, "
+      "or {\"abstain\":false,\"operations\":[...]} when every operand is an explicit number or boolean in the Goal text.\n"
+    "- operations[] entries use evaluate ops with JSON number/boolean args only. Do not invent operands. "
+      "Do not use framework_op, batch_op, llm_extract, or retrieval-only values.\n"
+    "- Do not silently repair missing values. Prefer abstain:true over inventing numbers.\n"
+    "Schema:\n"
+    "{\"abstain\":false,\"operations\":[{\"op\":\"mul\",\"args\":[12,7],\"id\":\"product\"}]}\n"
+    "Goal: {{goal}}\n"
+    "{{strategy_context}}\n"
+    "{{past_experience}}\n";
+
+/** Stage 2 — intent envelope with binding (literals + named batch_op). */
+const char* kEvaluateIntentScaffoldBindingGenerationTemplate =
+    "Rules:\n"
+    "- Respond with one valid JSON object and no markdown fences.\n"
+    "- Do not emit a plan array, step_id, RETRIEVAL, LLM, TOOL, or depends_on. The framework builds plan structure.\n"
+    "- Emit either {\"abstain\":true} when the Goal has no complete Goal-literal arithmetic to evaluate, "
+      "or {\"abstain\":false,\"operations\":[...]} when operands are Goal literals or named intra-batch refs.\n"
+    "- Every operation must have a nonempty unique string id. Args may be Goal literal JSON numbers/booleans "
+      "or named intra-batch refs {\"kind\":\"batch_op\",\"op_id\":\"<earlier id>\",\"field\":\"result\"}. "
+      "batch_op may only reference an earlier operation in the same operations array. "
+      "Do not use framework_op or llm_extract. Do not invent operands or bind retrieval-only values.\n"
+    "- Prefer one batch with batch_op for chained Goal-literal arithmetic. Prefer abstain:true over inventing numbers.\n"
+    "Schema:\n"
+    "{\"abstain\":false,\"operations\":["
+    "{\"op\":\"mul\",\"args\":[12,7],\"id\":\"product\"},"
+    "{\"op\":\"ge\",\"args\":[{\"kind\":\"batch_op\",\"op_id\":\"product\",\"field\":\"result\"},90],\"id\":\"meets_floor\"}]}\n"
+    "Sample goal text (all independent literals appear here; product 84 does not): "
+    "A batch of 12 by 7 units must meet a floor of 90. Does the product meet the floor? Answer yes or no only.\n"
+    "Goal: {{goal}}\n"
+    "{{strategy_context}}\n"
+    "{{past_experience}}\n";
+
 } // namespace
 
 namespace {
@@ -702,13 +740,20 @@ std::string PromptFactory::buildPlanPrompt(const std::string& goal,
                                             const std::string& continuation_core_context,
                                             const std::string& predecessor_lineage_context,
                                             Thoth::ToolPlanPolicy tool_policy,
-                                            bool allow_operand_binding) {
-    // EvaluateOnly uses built-in Stage 4a/4b.1 templates so workspace RETRIEVAL/LLM-only
-    // plan_generation.tmpl files cannot suppress evaluate advertising when enabled.
+                                            bool allow_operand_binding,
+                                            bool allow_intent_scaffold) {
+    // EvaluateOnly uses built-in Stage 4a/4b.1/Stage-2 templates so workspace
+    // RETRIEVAL/LLM-only plan_generation.tmpl files cannot suppress evaluate advertising.
     const bool evaluateOnly = (tool_policy == Thoth::ToolPlanPolicy::EvaluateOnly);
-    const char* evaluateTemplate = (evaluateOnly && allow_operand_binding)
-                                       ? kEvaluateBindingPlanGenerationTemplate
-                                       : kEvaluateOnlyPlanGenerationTemplate;
+    const bool intentMode = evaluateOnly && allow_intent_scaffold;
+    const char* evaluateTemplate = kEvaluateOnlyPlanGenerationTemplate;
+    if (intentMode) {
+        evaluateTemplate = allow_operand_binding
+                               ? kEvaluateIntentScaffoldBindingGenerationTemplate
+                               : kEvaluateIntentScaffoldGenerationTemplate;
+    } else if (evaluateOnly && allow_operand_binding) {
+        evaluateTemplate = kEvaluateBindingPlanGenerationTemplate;
+    }
     const std::string templateStr =
         evaluateOnly ? std::string(evaluateTemplate)
                      : loadTemplate("plan_generation.tmpl", kDefaultPlanGenerationTemplate);

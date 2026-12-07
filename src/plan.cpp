@@ -183,6 +183,9 @@ nlohmann::json Plan::to_json() const {
     if (experience_capture_present) {
         j["experience_capture"] = experience_capture;
     }
+    if (intent_scaffold_present) {
+        j["intent_scaffold"] = intent_scaffold;
+    }
     return j;
 }
 
@@ -281,6 +284,10 @@ Plan Plan::from_json(const nlohmann::json& j) {
     if (j.contains("experience_capture") && j["experience_capture"].is_object()) {
         plan.experience_capture_present = true;
         plan.experience_capture = j["experience_capture"];
+    }
+    if (j.contains("intent_scaffold") && j["intent_scaffold"].is_object()) {
+        plan.intent_scaffold_present = true;
+        plan.intent_scaffold = j["intent_scaffold"];
     }
     return plan;
 }

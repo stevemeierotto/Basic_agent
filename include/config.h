@@ -64,6 +64,15 @@ public:
      * resolves/fail-closes at runtime. Stage 4a literal-only when OFF.
      */
     bool allow_evaluate_operand_binding = false;
+    /**
+     * Stage 2: computational intent scaffold (default OFF). Operator-selected.
+     * Env: THOTH_ALLOW_EVALUATE_INTENT_SCAFFOLD=1.
+     * When ON with allow_evaluate_tool_in_plans, planner asks for a Bid envelope
+     * and the framework builds RETRIEVAL→evaluate→LLM (or abstain RETRIEVAL→LLM).
+     * When OFF, full-plan EvaluateOnly / RETRIEVAL–LLM planning is unchanged.
+     * batch_op still requires allow_evaluate_operand_binding.
+     */
+    bool allow_evaluate_intent_scaffold = false;
 
     // Phase 5.1: Retrieval Weights
     float wq = 0.4f;

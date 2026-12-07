@@ -9,6 +9,7 @@
 #include "../include/llm_planner.h"
 #include "../include/alp_sha256.h"
 #include "../include/config.h"
+#include "../include/evaluate_intent_scaffold.h"
 #include "../include/generation_budget.h"
 #include "../include/generation_call_log.h"
 #include "../include/logger.h"
@@ -118,6 +119,39 @@ GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
         allow_tool_steps ? ToolPlanPolicy::EvaluateOnly : ToolPlanPolicy::None);
 }
 
+GeneratedPlanAssessment assessIntentEnvelope(const std::string& llm_response,
+                                             const std::string& plan_id,
+                                             const std::string& prompt_goal,
+                                             bool allow_operand_binding) {
+    GeneratedPlanAssessment assessment;
+    const auto envelope = EvaluateIntentScaffold::parseEnvelope(llm_response);
+    if (!envelope.ok) {
+        assessment.reason =
+            envelope.error.empty() ? "intent envelope invalid" : envelope.error;
+        return assessment;
+    }
+
+    Plan candidate;
+    std::string build_error;
+    if (!EvaluateIntentScaffold::buildPlanFromEnvelope(
+            candidate, plan_id, prompt_goal, envelope, build_error)) {
+        assessment.reason = build_error;
+        return assessment;
+    }
+
+    auto validation = PlanValidator::validateAndRepair(
+        candidate, ToolPlanPolicy::EvaluateOnly, allow_operand_binding);
+    assessment.depends_on_repaired = validation.depends_on_repaired;
+    if (!validation.valid) {
+        assessment.reason = validation.reason;
+        return assessment;
+    }
+
+    assessment.plan = candidate;
+    assessment.reason = validation.depends_on_repaired ? "depends_on wired" : "ok";
+    return assessment;
+}
+
 const char* plannerFailureClassLabel(PlannerFailureClass failure) {
     switch (failure) {
         case PlannerFailureClass::Length: return "length";
@@ -149,7 +183,8 @@ bool isSchemaAssessmentReason(const std::string& reason) {
         || reason.rfind("Duplicate step_id", 0) == 0
         || reason.rfind("Unknown depends_on", 0) == 0
         || reason.rfind("Dependency cycle", 0) == 0
-        || reason.rfind("evaluate TOOL step '", 0) == 0;
+        || reason.rfind("evaluate TOOL step '", 0) == 0
+        || reason.rfind("intent envelope", 0) == 0;
 }
 
 std::string capDiagnostic(const std::string& text) {
@@ -186,8 +221,51 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
                                     const std::string& previous_response,
                                     PlannerFailureClass failure,
                                     ToolPlanPolicy tool_policy,
-                                    bool allow_operand_binding) {
+                                    bool allow_operand_binding,
+                                    bool allow_intent_scaffold) {
     const bool evaluateOnly = (tool_policy == ToolPlanPolicy::EvaluateOnly);
+    const bool intentMode = evaluateOnly && allow_intent_scaffold;
+    if (intentMode) {
+        const char* envelopeHint = allow_operand_binding
+            ? "Return one Bid envelope only: {\"abstain\":true} or "
+              "{\"abstain\":false,\"operations\":[...]} with unique op ids. "
+              "Args may be Goal literals or batch_op refs to earlier op ids in the same array. "
+              "Do not emit a plan array, steps, or framework_op. Do not invent operands."
+            : "Return one Bid envelope only: {\"abstain\":true} or "
+              "{\"abstain\":false,\"operations\":[...]} with Goal-literal JSON number/boolean args. "
+              "Do not emit a plan array, steps, batch_op, or framework_op. Do not invent operands.";
+        std::string retry = prompt + "\n\nERROR: " + validation_reason + ". ";
+        switch (failure) {
+            case PlannerFailureClass::Length:
+                retry += "Respond with JSON only. ";
+                retry += envelopeHint;
+                retry += "\nPrevious response omitted because it hit the completion token limit.";
+                return retry;
+            case PlannerFailureClass::Parse:
+                retry += "Return one fresh, complete JSON intent envelope. Do not continue or repair "
+                         "the previous text.\n";
+                return retry;
+            case PlannerFailureClass::Schema:
+                retry += "A required intent field is missing or invalid. ";
+                retry += envelopeHint;
+                retry += " Do not repeat the rejected envelope.\n";
+                return retry;
+            case PlannerFailureClass::Provider:
+                retry += "The model provider failed. This is not a schema error. Return one complete "
+                         "JSON intent envelope.\n";
+                if (!previous_response.empty()) {
+                    retry += "Provider detail: " + capDiagnostic(previous_response) + "\n";
+                }
+                return retry;
+            case PlannerFailureClass::None:
+                break;
+        }
+        retry += "Respond with JSON only. ";
+        retry += envelopeHint;
+        retry += "\n";
+        return retry;
+    }
+
     const char* allowedSteps = evaluateOnly
         ? (allow_operand_binding
                ? "further RETRIEVAL, LLM, and evaluate TOOL steps are allowed with depends_on on each LLM step. "
@@ -254,13 +332,18 @@ std::optional<Plan> parsePlanWithValidation(const std::string& llm_response,
                                             const std::string& prompt_goal,
                                             Thoth::ToolPlanPolicy policy,
                                             bool allow_operand_binding,
+                                            bool allow_intent_scaffold,
                                             bool& depends_on_repaired,
                                             bool& fallback_used,
                                             std::string& validation_reason) {
     depends_on_repaired = false;
     fallback_used = false;
-    const Thoth::GeneratedPlanAssessment assessment = Thoth::assessGeneratedPlan(
-        llm_response, plan_id, prompt_goal, policy, allow_operand_binding);
+    const Thoth::GeneratedPlanAssessment assessment =
+        (policy == Thoth::ToolPlanPolicy::EvaluateOnly && allow_intent_scaffold)
+            ? Thoth::assessIntentEnvelope(
+                  llm_response, plan_id, prompt_goal, allow_operand_binding)
+            : Thoth::assessGeneratedPlan(
+                  llm_response, plan_id, prompt_goal, policy, allow_operand_binding);
     depends_on_repaired = assessment.depends_on_repaired;
     validation_reason = assessment.reason;
     return assessment.plan;
@@ -309,6 +392,11 @@ Thoth::ToolPlanPolicy LLMPlanner::activeToolPlanPolicy() const {
 bool LLMPlanner::allowOperandBinding() const {
     return config_ && config_->allow_evaluate_tool_in_plans
         && config_->allow_evaluate_operand_binding;
+}
+
+bool LLMPlanner::allowIntentScaffold() const {
+    return config_ && config_->allow_evaluate_tool_in_plans
+        && config_->allow_evaluate_intent_scaffold;
 }
 
 static int64_t nowMs() {
@@ -461,10 +549,11 @@ Plan LLMPlanner::create_plan(const std::string& goal,
     Thoth::PlannerPromptMetrics prompt_metrics;
     const Thoth::ToolPlanPolicy tool_policy = activeToolPlanPolicy();
     const bool operand_binding = allowOperandBinding();
+    const bool intent_scaffold = allowIntentScaffold();
     std::string prompt = prompt_factory_->buildPlanPrompt(
         prompt_goal, strategy_context, past_experience, &prompt_metrics,
         continuation_core_context, predecessor_lineage_context, tool_policy,
-        operand_binding);
+        operand_binding, intent_scaffold);
     if (plan_reuse_in_goal) {
         prompt_metrics.plan_reuse_bytes = reuse_block.size();
     }
@@ -532,6 +621,12 @@ Plan LLMPlanner::create_plan(const std::string& goal,
              {"experience_dropped", prompt_metrics.experience_dropped},
              {"core_exceeds_budget", true}});
         plan = finalizePlanOrFallback(plan.plan_id, prompt_goal, std::nullopt, fallback_used);
+        if (intent_scaffold && fallback_used) {
+            Thoth::EvaluateIntentScaffold::stampIntentScaffold(
+                plan,
+                Thoth::EvaluateIntentScaffold::kDispositionInvalidFallback,
+                Thoth::EvaluateIntentScaffold::kOperationsSourceNone);
+        }
         Thoth::ExperienceCapture::attachObservedPlannerContext(plan, selection, prompt_metrics);
         StructuredLogger::instance().log(
             LogLevel::Info,
@@ -542,6 +637,11 @@ Plan LLMPlanner::create_plan(const std::string& goal,
              {"step_count", plan.steps.size()},
              {"fallback_used", fallback_used},
              {"plan_origin", plan.plan_origin},
+             {"intent_scaffold", intent_scaffold},
+             {"intent_scaffold_disposition",
+              plan.intent_scaffold_present
+                  ? plan.intent_scaffold.value("disposition", "")
+                  : ""},
              {"core_exceeds_budget", true}});
         save_plan(plan);
         return plan;
@@ -564,7 +664,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
     } else {
         validated = parsePlanWithValidation(
             first.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), operand_binding,
-            depends_on_repaired, fallback_used, validation_reason);
+            intent_scaffold, depends_on_repaired, fallback_used, validation_reason);
         first_failure = Thoth::classifyPlannerFailure(
             true, first.finish_reason, validation_reason, validated.has_value());
     }
@@ -578,7 +678,8 @@ Plan LLMPlanner::create_plan(const std::string& goal,
 
         const std::string diagnostic = first.ok ? first.text : first.error;
         std::string retry_prompt = Thoth::buildPlannerRetryPrompt(
-            prompt, validation_reason, diagnostic, first_failure, tool_policy, operand_binding);
+            prompt, validation_reason, diagnostic, first_failure, tool_policy, operand_binding,
+            intent_scaffold);
         Thoth::GenerationCallContext retry = call;
         retry.call_type = "plan_retry";
         retry.attempt = 1;
@@ -591,11 +692,17 @@ Plan LLMPlanner::create_plan(const std::string& goal,
         } else {
             validated = parsePlanWithValidation(
                 second.text, plan.plan_id, prompt_goal, activeToolPlanPolicy(), operand_binding,
-                depends_on_repaired, fallback_used, validation_reason);
+                intent_scaffold, depends_on_repaired, fallback_used, validation_reason);
             second_failure = Thoth::classifyPlannerFailure(
                 true, second.finish_reason, validation_reason, validated.has_value());
         }
         plan = finalizePlanOrFallback(plan.plan_id, prompt_goal, validated, fallback_used);
+        if (intent_scaffold && fallback_used) {
+            Thoth::EvaluateIntentScaffold::stampIntentScaffold(
+                plan,
+                Thoth::EvaluateIntentScaffold::kDispositionInvalidFallback,
+                Thoth::EvaluateIntentScaffold::kOperationsSourceNone);
+        }
         logGeneration(second, validated.has_value(), fallback_used, false, depends_on_repaired,
                       validated.has_value() ? Thoth::PlannerFailureClass::None : second_failure,
                       validated.has_value() ? "accepted" : "fallback", plan);
@@ -618,6 +725,11 @@ Plan LLMPlanner::create_plan(const std::string& goal,
          {"depends_on_repaired", depends_on_repaired},
          {"fallback_used", fallback_used},
          {"plan_origin", plan.plan_origin},
+         {"intent_scaffold", intent_scaffold},
+         {"intent_scaffold_disposition",
+          plan.intent_scaffold_present
+              ? plan.intent_scaffold.value("disposition", "")
+              : ""},
          {"validation_reason", validation_reason}});
 
     save_plan(plan);
@@ -708,9 +820,10 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
         first_failure = Thoth::PlannerFailureClass::Provider;
         validation_reason = first.error;
     } else {
+        // Revision stays full-plan EvaluateOnly (intent scaffold is create_plan only).
         validated = parsePlanWithValidation(
             first.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(), operand_binding,
-            depends_on_repaired, fallback_used, validation_reason);
+            /*allow_intent_scaffold=*/false, depends_on_repaired, fallback_used, validation_reason);
         first_failure = Thoth::classifyPlannerFailure(
             true, first.finish_reason, validation_reason, validated.has_value());
     }
@@ -724,7 +837,8 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
 
         const std::string diagnostic = first.ok ? first.text : first.error;
         std::string retry_prompt = Thoth::buildPlannerRetryPrompt(
-            prompt, validation_reason, diagnostic, first_failure, tool_policy, operand_binding);
+            prompt, validation_reason, diagnostic, first_failure, tool_policy, operand_binding,
+            /*allow_intent_scaffold=*/false);
         Thoth::GenerationCallContext retry = call;
         retry.call_type = "revision_retry";
         retry.attempt = 1;
@@ -739,7 +853,8 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
         } else {
             validated = parsePlanWithValidation(
                 second.text, existing_plan.plan_id, prompt_goal, activeToolPlanPolicy(),
-                operand_binding, depends_on_repaired, fallback_used, validation_reason);
+                operand_binding, /*allow_intent_scaffold=*/false, depends_on_repaired,
+                fallback_used, validation_reason);
             second_failure = Thoth::classifyPlannerFailure(
                 true, second.finish_reason, validation_reason, validated.has_value());
         }
@@ -758,6 +873,14 @@ Plan LLMPlanner::revise_plan(const Plan& existing_plan,
         revised.status = PlanStatus::ACTIVE;
         revised.current_index = 0;
         revised.plan_origin = "model";
+        // Full-plan revision replaces framework topology; retain audit that the
+        // episode began under intent scaffold without claiming structure_source
+        // still describes the revised steps.
+        if (existing_plan.intent_scaffold_present && existing_plan.intent_scaffold.is_object()) {
+            revised.intent_scaffold_present = true;
+            revised.intent_scaffold = existing_plan.intent_scaffold;
+            revised.intent_scaffold["superseded_by_full_plan_revision"] = true;
+        }
         const Thoth::GenerationOutcome& acceptedOutcome = retryOutcome.has_value() ? *retryOutcome : first;
 
         logGeneration(acceptedOutcome, true, false, false, depends_on_repaired,

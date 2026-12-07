@@ -49,6 +49,12 @@ GeneratedPlanAssessment assessGeneratedPlan(const std::string& llm_response,
                                             const std::string& prompt_goal,
                                             bool allow_tool_steps);
 
+/** Stage 2 Path A: Bid envelope → scaffold → validateAndRepair(EvaluateOnly). */
+GeneratedPlanAssessment assessIntentEnvelope(const std::string& llm_response,
+                                             const std::string& plan_id,
+                                             const std::string& prompt_goal,
+                                             bool allow_operand_binding);
+
 PlannerFailureClass classifyPlannerFailure(bool provider_ok,
                                            const std::string& finish_reason,
                                            const std::string& assessment_reason,
@@ -59,7 +65,8 @@ std::string buildPlannerRetryPrompt(const std::string& prompt,
                                     const std::string& previous_response,
                                     PlannerFailureClass failure,
                                     ToolPlanPolicy tool_policy = ToolPlanPolicy::None,
-                                    bool allow_operand_binding = false);
+                                    bool allow_operand_binding = false,
+                                    bool allow_intent_scaffold = false);
 
 struct LibraryProvenance {
     std::string path;
@@ -108,6 +115,8 @@ private:
 
     Thoth::ToolPlanPolicy activeToolPlanPolicy() const;
     bool allowOperandBinding() const;
+    /** True when evaluate-in-plans and operator-selected intent scaffold are ON. */
+    bool allowIntentScaffold() const;
 
     std::string generate_uuid();
     void save_plan(const Plan& plan);

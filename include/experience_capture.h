@@ -238,6 +238,11 @@ inline void stampTrajectoryHistoryCapture(Trajectory& trajectory,
             cap[it.key()] = it.value();
         }
     }
+    // Stage 2: durable intent-scaffold provenance on the final trajectory capture
+    // envelope (also retained on plan_initial / plan_json via Plan serde).
+    if (plan.intent_scaffold_present && plan.intent_scaffold.is_object()) {
+        cap["intent_scaffold"] = plan.intent_scaffold;
+    }
     cap["mechanical_completion"] =
         buildMechanicalCompletion(plan.status, success_score);
     if (reflection_handoff) {

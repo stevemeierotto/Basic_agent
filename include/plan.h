@@ -160,6 +160,14 @@ struct Plan {
     // EGAR Stage 1: observed planner context / predecessor links. Absent on legacy rows.
     bool experience_capture_present = false;
     nlohmann::json experience_capture = nlohmann::json::object();
+    /**
+     * Stage 2 intent scaffold provenance. Absent on legacy / non-intent plans.
+     * When present: disposition compute|abstain|invalid_fallback; structure_source
+     * framework; operations_source model|none. Distinguishes model-selected ops
+     * from framework-built topology, and intentional abstain from invalid fallback.
+     */
+    bool intent_scaffold_present = false;
+    nlohmann::json intent_scaffold = nlohmann::json::object();
 
     nlohmann::json to_json() const;
     /** Planner-boundary view: root `plan` array and string `step_type`. Not the stored plan. */

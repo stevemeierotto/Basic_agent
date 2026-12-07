@@ -105,6 +105,8 @@ public:
      * @param tool_policy Stage 4a: EvaluateOnly swaps in evaluate-capable plan rules/schema.
      *        None preserves production RETRIEVAL/LLM-only templates (default).
      * @param allow_operand_binding Stage 4b.1: when EvaluateOnly, advertise framework_op refs.
+     * @param allow_intent_scaffold Stage 2: when EvaluateOnly, ask for Bid envelope only
+     *        (no plan topology). Revision prompts ignore this flag.
      */
     std::string buildPlanPrompt(const std::string& goal,
                                 const std::string& strategy_context,
@@ -113,7 +115,8 @@ public:
                                 const std::string& continuation_core_context = "",
                                 const std::string& predecessor_lineage_context = "",
                                 Thoth::ToolPlanPolicy tool_policy = Thoth::ToolPlanPolicy::None,
-                                bool allow_operand_binding = false);
+                                bool allow_operand_binding = false,
+                                bool allow_intent_scaffold = false);
 
     std::string buildRevisionPrompt(const std::string& goal,
                                     const std::string& existing_plan_json,
