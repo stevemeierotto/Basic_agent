@@ -198,6 +198,19 @@ if(THOTH_BUILD_ENGINE)
     target_link_libraries(basic_agent PRIVATE Threads::Threads)
 endif()
 
+# GRAG-CORE-VALIDATION-v1 — research-only math (docs/GRAG_CORE_VALIDATION_PROTOCOL.md).
+# Not linked into libbasic_agent / production engine.
+add_library(grag_core_validation STATIC src/grag_core_validation.cpp)
+target_include_directories(grag_core_validation PUBLIC include)
+target_link_libraries(grag_core_validation PUBLIC basic_agent)
+set_target_properties(grag_core_validation PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    FOLDER "research")
+
+add_executable(run_grag_core_validation src/run_grag_core_validation.cpp)
+target_link_libraries(run_grag_core_validation PRIVATE grag_core_validation)
+set_target_properties(run_grag_core_validation PROPERTIES FOLDER "research")
+
 # Benchmark Tool
 add_executable(run_grag_benchmark src/run_grag_benchmark.cpp)
 target_link_libraries(run_grag_benchmark PRIVATE basic_agent)
