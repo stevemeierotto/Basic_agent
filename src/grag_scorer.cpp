@@ -111,7 +111,6 @@ std::vector<std::pair<CodeChunk, float>> GragScorer::rescore(
     diagnostics_out.direction_magnitude = magnitude;
     
     float alpha = compute_alpha(D, config.direction_threshold);
-    diagnostics_out.alpha = alpha;
 
     if (!config.grag_directional || D.empty()) {
         diagnostics_out.scoring_type = "rag_hybrid";
@@ -121,11 +120,71 @@ std::vector<std::pair<CodeChunk, float>> GragScorer::rescore(
         else if (alpha > 0.99f) diagnostics_out.scoring_type = "grag_hybrid";
         else diagnostics_out.scoring_type = "grag_blended_hybrid";
     }
+    // Report the alpha actually used in the blend (after directional force-off).
+    diagnostics_out.alpha = alpha;
+
+    // P4b — effective weights / activity (after runtime suppression already on config)
+    constexpr float kWeightEps = 1e-9f;
+    constexpr float kEmbedEps = 1e-9f;
+    diagnostics_out.effective_retrieval_diag_present = true;
+    diagnostics_out.effective_wq = config.wq;
+    diagnostics_out.effective_wd = config.wd;
+    diagnostics_out.effective_wt = config.wt;
+    diagnostics_out.effective_keyword_weight = config.keyword_weight;
+    diagnostics_out.effective_graph_weight = config.graph_weight;
+    // Match arithmetic: directional term is alpha*wd*goal_sim with this alpha.
+    // The 0.01 threshold only labels scoring_type; it does not zero the term.
+    diagnostics_out.directional_scoring_active =
+        config.grag_directional && !D.empty() && alpha > kWeightEps;
+    diagnostics_out.directional_status =
+        diagnostics_out.directional_scoring_active ? "active" : "inactive";
+
+    bool traj_nonzero = false;
+    for (float v : trajectory_embedding) {
+        if (std::fabs(v) > kEmbedEps) {
+            traj_nonzero = true;
+            break;
+        }
+    }
+    diagnostics_out.trajectory_available = traj_nonzero;
+    diagnostics_out.trajectory_scoring_active =
+        traj_nonzero && std::fabs(config.wt) > kWeightEps;
+    diagnostics_out.trajectory_status =
+        diagnostics_out.trajectory_scoring_active
+            ? "active"
+            : (traj_nonzero ? "inactive" : "inactive");
+
+    // Classify C from the embedding actually scored. When suppress_directional
+    // cleared C for this call, preserve caller classification (RAG sets it from
+    // pre-suppress C: empty vs unknown).
+    if (!current_embedding.empty()) {
+        if (diagnostics_out.cognitive_state_class.empty()) {
+            diagnostics_out.cognitive_state_class = "unknown";
+        }
+    } else if (diagnostics_out.suppress_directional) {
+        if (diagnostics_out.cognitive_state_class.empty()) {
+            diagnostics_out.cognitive_state_class = "unknown";
+        }
+    } else {
+        diagnostics_out.cognitive_state_class = "empty";
+    }
 
     // Dynamic TF-IDF query embedding if needed
     std::vector<float> tfidf_query;
     if (tfidf_engine && !query_text.empty()) {
         tfidf_query = tfidf_engine->embed(query_text);
+    }
+
+    if (!tfidf_query.empty()) {
+        diagnostics_out.keyword_channel_status = "tfidf_active";
+        diagnostics_out.keyword_channel_available = true;
+    } else if (tfidf_engine != nullptr && !query_text.empty()) {
+        // Engine present but produced empty TF-IDF query — treat as inactive channel.
+        diagnostics_out.keyword_channel_status = "inactive";
+        diagnostics_out.keyword_channel_available = false;
+    } else {
+        diagnostics_out.keyword_channel_status = "stored_chunk_fallback";
+        diagnostics_out.keyword_channel_available = true;
     }
 
     std::unordered_map<std::string, std::vector<float>> chunk_tfidf_cache;
@@ -173,6 +232,8 @@ std::vector<std::pair<CodeChunk, float>> GragScorer::rescore(
         if (alpha < 0.001f) {
              semantic_weight = 1.0f; // Pure RAG uses full semantic signal
         }
+        // Record once (identical for all chunks on this call).
+        diagnostics_out.query_semantic_weight_applied = semantic_weight;
         
         float vector_score = semantic_weight * sb.query_sim
                            + alpha           * config.wd * sb.goal_sim

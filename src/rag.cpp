@@ -114,6 +114,19 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
     if (activeGoal.empty()) {
         recallK = std::max(topK * 12, 120);
     }
+
+    // P4b — call-level diagnostics (scorer fills weights / T / keyword activity)
+    diagnostics.effective_retrieval_diag_present = true;
+    diagnostics.top_k = topK;
+    diagnostics.recall_k = recallK;
+    diagnostics.suppress_directional = suppress_directional_embeddings;
+    {
+        const std::vector<float>& cForClass = suppress_directional_embeddings
+            ? (c_emb.empty() ? currentEmbedding : c_emb)
+            : activeCurrent;
+        // Only empty is reliable from embeddings; stub "none" C embeds as non-empty → unknown.
+        diagnostics.cognitive_state_class = cForClass.empty() ? "empty" : "unknown";
+    }
     
     // Note: indexManager->retrieveChunks usually handles its own locking for the search,
     // but we need the chunks themselves to stay valid while we rescore.

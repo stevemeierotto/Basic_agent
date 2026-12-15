@@ -3220,46 +3220,7 @@ std::optional<GragDiagnostics> cm1DiagnosticsFromResult(const nlohmann::json& st
         || !step_result["diagnostics"].is_object()) {
         return std::nullopt;
     }
-    const auto& d = step_result["diagnostics"];
-    GragDiagnostics out;
-    out.scoring_type = d.value("scoring_type", "");
-    out.routing_mode = d.value("routing_mode", "");
-    out.alpha = d.value("alpha", 0.0f);
-    out.direction_magnitude = d.value("direction_magnitude", 0.0f);
-    out.chunks_retrieved = d.value("chunks_retrieved", 0);
-    out.chunks_reranked = d.value("chunks_reranked", 0);
-    out.graph_total_nodes = d.value("graph_total_nodes", 0);
-    out.graph_total_edges = d.value("graph_total_edges", 0);
-    out.graph_avg_weight = d.value("graph_avg_weight", 0.0f);
-    out.graph_activations = d.value("graph_activations", 0);
-    out.graph_max_contribution = d.value("graph_max_contribution", 0.0f);
-    if (d.contains("final_scores") && d["final_scores"].is_array()) {
-        for (const auto& s : d["final_scores"]) {
-            if (s.is_number()) out.final_scores.push_back(s.get<float>());
-        }
-    }
-    if (d.contains("breakdowns") && d["breakdowns"].is_array()) {
-        for (const auto& b : d["breakdowns"]) {
-            if (!b.is_object()) continue;
-            ScoreBreakdown sb;
-            sb.file_name = b.value("file_name", "");
-            sb.symbol = b.value("symbol", "");
-            sb.code_text = b.value("code_text", "");
-            sb.source_node_id = b.value("source_node_id", "");
-            if (b.contains("query_sim") && b["query_sim"].is_number()) {
-                sb.query_sim = b["query_sim"].get<float>();
-            } else {
-                sb.query_sim = std::numeric_limits<float>::quiet_NaN();
-            }
-            sb.goal_sim = b.value("goal_sim", 0.0f);
-            sb.trajectory_sim = b.value("trajectory_sim", 0.0f);
-            sb.keyword_score = b.value("keyword_score", 0.0f);
-            sb.graph_score = b.value("graph_score", 0.0f);
-            sb.final_score = b.value("final_score", 0.0f);
-            out.breakdowns.push_back(std::move(sb));
-        }
-    }
-    return out;
+    return GragDiagnostics::from_json(step_result["diagnostics"]);
 }
 
 bool cm1MockSynthesisEnabled() {
