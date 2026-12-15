@@ -13,6 +13,7 @@
 #include "file_handler.h"
 #include "inference_client.h"
 #include "inference_endpoint.h"
+#include "logger.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -144,12 +145,87 @@ void logInferenceBackendMisconfigWarnings(const Config* config) {
     }
 }
 
-void logResolvedRuntimeConfig(const Config* config) {
+std::string workspaceSelectionSource() {
+    const char* override = std::getenv("THOTH_WORKSPACE_PATH");
+    if (override && *override) {
+        return "THOTH_WORKSPACE_PATH";
+    }
+    return "project_default";
+}
+
+RetrievalConfigProvenance resolveAndLoadRetrievalConfig(Config& config) {
+    FileHandler fileHandler;
+    RetrievalConfigProvenance out;
+    out.project_root = fileHandler.getProjectRoot();
+    out.workspace_path = fileHandler.getAgentWorkspacePath();
+    out.workspace_selection_source = workspaceSelectionSource();
+    out.retrieval_config_path = fileHandler.getAgentWorkspacePath("retrieval_config.json");
+    out.retrieval_file_existed = std::filesystem::exists(out.retrieval_config_path);
+
+    if (out.retrieval_file_existed) {
+        if (config.loadRetrievalConfig(out.retrieval_config_path)) {
+            out.retrieval_config_source = "persisted_file";
+            out.retrieval_weights_from_persisted = true;
+            out.retrieval_weights_governed_by = "persisted_retrieval_config";
+        } else {
+            out.retrieval_config_source = "load_failed_defaults_retained";
+            out.retrieval_weights_from_persisted = false;
+            out.retrieval_weights_governed_by = "compiled_defaults";
+        }
+    } else {
+        config.saveRetrievalConfig(out.retrieval_config_path);
+        out.retrieval_config_source = "defaults_written";
+        out.retrieval_weights_from_persisted = false;
+        out.retrieval_weights_governed_by = "compiled_defaults";
+    }
+
+    out.wq = config.wq;
+    out.wd = config.wd;
+    out.wt = config.wt;
+    out.keyword_weight = config.keyword_weight;
+    out.graph_weight = config.graph_weight;
+    out.graph_weight_source = "config_object_not_in_retrieval_file";
+    return out;
+}
+
+nlohmann::json runtimeConfigIdentityMetadata(const RetrievalConfigProvenance& provenance) {
+    return nlohmann::json{
+        {"workspace_path", provenance.workspace_path},
+        {"workspace_selection_source", provenance.workspace_selection_source},
+        {"project_root", provenance.project_root},
+        {"retrieval_config_path", provenance.retrieval_config_path},
+        {"retrieval_config_source", provenance.retrieval_config_source},
+        {"retrieval_file_existed", provenance.retrieval_file_existed},
+        {"retrieval_weights_from_persisted", provenance.retrieval_weights_from_persisted},
+        {"retrieval_weights_governed_by", provenance.retrieval_weights_governed_by},
+        {"retrieval_weights",
+         {{"query", provenance.wq},
+          {"direction", provenance.wd},
+          {"trajectory", provenance.wt},
+          {"keyword", provenance.keyword_weight},
+          {"graph", provenance.graph_weight}}},
+        {"graph_weight_source", provenance.graph_weight_source},
+    };
+}
+
+void logResolvedRuntimeConfig(const Config* config,
+                              const RetrievalConfigProvenance* retrieval) {
+    FileHandler fileHandler;
+
+    if (config != nullptr && retrieval != nullptr) {
+        const nlohmann::json meta = runtimeConfigIdentityMetadata(*retrieval);
+        StructuredLogger::instance().log(
+            LogLevel::Info,
+            "runtime",
+            "RUNTIME_CONFIG_IDENTITY",
+            "Resolved workspace and retrieval configuration identity",
+            meta);
+    }
+
     if (!runtimeConfigDiagnosticsEnabled(config)) {
         return;
     }
 
-    FileHandler fileHandler;
     const auto endpoints = config != nullptr ? resolveInferenceEndpoints(*config)
                                            : resolveInferenceEndpoints();
 
@@ -159,8 +235,14 @@ void logResolvedRuntimeConfig(const Config* config) {
         backend ? inferenceBackendName(*backend)
                 : (backend_error.empty() ? "unknown" : "invalid");
 
+    const std::string workspace = retrieval ? retrieval->workspace_path
+                                            : fileHandler.getAgentWorkspacePath();
+    const std::string selection = retrieval ? retrieval->workspace_selection_source
+                                            : workspaceSelectionSource();
+
     std::cerr << "[Thoth] project_root=" << fileHandler.getProjectRoot() << '\n'
-              << "[Thoth] workspace=" << fileHandler.getAgentWorkspacePath() << '\n'
+              << "[Thoth] workspace=" << workspace << '\n'
+              << "[Thoth] workspace_selection_source=" << selection << '\n'
               << "[Thoth] logs=" << fileHandler.getLogsPath() << '\n'
               << "[Thoth] inference_backend=" << backend_name << '\n'
               << "[Thoth] inference_base=" << endpoints.base_url << '\n'
@@ -169,9 +251,19 @@ void logResolvedRuntimeConfig(const Config* config) {
         std::cerr << "[Thoth] llm_model=" << config->llm_model << '\n'
                   << "[Thoth] embedding_model=" << config->embedding_model << '\n';
     }
+    if (retrieval) {
+        std::cerr << "[Thoth] retrieval_config=" << retrieval->retrieval_config_path << '\n'
+                  << "[Thoth] retrieval_config_source=" << retrieval->retrieval_config_source
+                  << '\n'
+                  << "[Thoth] retrieval_weights_governed_by="
+                  << retrieval->retrieval_weights_governed_by << '\n'
+                  << "[Thoth] wq=" << retrieval->wq << " wd=" << retrieval->wd
+                  << " wt=" << retrieval->wt << " wk=" << retrieval->keyword_weight
+                  << " wg=" << retrieval->graph_weight << " (" << retrieval->graph_weight_source
+                  << ")\n";
+    }
     std::cerr << "[Thoth] database="
-              << (std::filesystem::path(fileHandler.getAgentWorkspacePath()) / "memory.db").string()
-              << '\n'
+              << (std::filesystem::path(workspace) / "memory.db").string() << '\n'
               << "[Thoth] config=" << fileHandler.getAgentWorkspacePath("config.json") << '\n';
 }
 

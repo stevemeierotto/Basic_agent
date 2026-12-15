@@ -98,23 +98,21 @@ BasicAgentPlugin::BasicAgentPlugin()
     }
     config.applyEnvironmentOverrides();
 
-    Thoth::logResolvedRuntimeConfig(&config);
     Thoth::logInferenceBackendMisconfigWarnings(&config);
     Thoth::logEmbeddingStartupProbe(&config);
 
-    // --- Load retrieval_config.json (Phase 5.1) ---
-    std::string retConfigPath = fileHandler.getAgentWorkspacePath("retrieval_config.json");
-    if (std::filesystem::exists(retConfigPath)) {
-        if (config.loadRetrievalConfig(retConfigPath)) {
-            std::cerr << "[BasicAgentPlugin] Retrieval config loaded from: " << retConfigPath << "\n";
-        } else {
-            std::cerr << "[BasicAgentPlugin] Error loading retrieval_config.json\n";
-        }
-    } else {
-        // Save defaults if not exists
-        config.saveRetrievalConfig(retConfigPath);
+    // --- Load retrieval_config.json (Phase 5.1), then log identity (P4a) ---
+    const Thoth::RetrievalConfigProvenance retrievalProv =
+        Thoth::resolveAndLoadRetrievalConfig(config);
+    if (retrievalProv.retrieval_config_source == "persisted_file") {
+        std::cerr << "[BasicAgentPlugin] Retrieval config loaded from: "
+                  << retrievalProv.retrieval_config_path << "\n";
+    } else if (retrievalProv.retrieval_config_source == "defaults_written") {
         std::cerr << "[BasicAgentPlugin] Created default retrieval_config.json\n";
+    } else if (retrievalProv.retrieval_config_source == "load_failed_defaults_retained") {
+        std::cerr << "[BasicAgentPlugin] Error loading retrieval_config.json\n";
     }
+    Thoth::logResolvedRuntimeConfig(&config, &retrievalProv);
 
     if (config.enable_episodic_evaluation_publication && episode_event_channel_) {
         Thoth::setEvaluationSubscriberPipelineTelemetryEnabled(
