@@ -412,7 +412,8 @@ bool synthesizeEmbeddingCache(const std::vector<std::pair<std::string, std::stri
                               int dim,
                               const std::string& embedding_version,
                               EmbeddingCacheDocument* out,
-                              std::string* err) {
+                              std::string* err,
+                              const std::string& backend_id) {
     if (!out) {
         if (err) *err = "out null";
         return false;
@@ -422,6 +423,7 @@ bool synthesizeEmbeddingCache(const std::vector<std::pair<std::string, std::stri
         return false;
     }
     out->embedding_version = embedding_version;
+    out->backend_id = backend_id;
     out->manifest.clear();
     out->cache = FrozenEmbeddingCache{};
     out->cache.embedding_version = embedding_version;
@@ -444,6 +446,7 @@ bool synthesizeEmbeddingCache(const std::vector<std::pair<std::string, std::stri
 nlohmann::json embeddingCacheToJson(const EmbeddingCacheDocument& doc) {
     nlohmann::json j;
     j["embedding_version"] = doc.embedding_version;
+    j["backend_id"] = doc.backend_id;
     j["content_fingerprint"] = doc.content_fingerprint;
     j["manifest"] = nlohmann::json::array();
     for (const auto& e : doc.manifest) {
@@ -466,6 +469,7 @@ bool embeddingCacheFromJson(const nlohmann::json& j, EmbeddingCacheDocument* out
         return false;
     }
     out->embedding_version = j.value("embedding_version", "");
+    out->backend_id = j.value("backend_id", "");
     out->content_fingerprint = j.value("content_fingerprint", "");
     out->manifest.clear();
     out->cache = FrozenEmbeddingCache{};
@@ -488,9 +492,10 @@ bool embeddingCacheFromJson(const nlohmann::json& j, EmbeddingCacheDocument* out
 }
 
 std::string recomputeEmbeddingCacheFingerprint(const EmbeddingCacheDocument& doc) {
-    // Seal: embedding_version + text manifest shas + full vector payload fingerprint.
+    // Seal: version + backend + text manifest shas + full vector payload fingerprint.
     std::ostringstream fp;
     fp << doc.embedding_version << '\n';
+    fp << doc.backend_id << '\n';
     std::size_t dim = 0;
     if (!doc.cache.vectors.empty()) {
         dim = doc.cache.vectors.begin()->second.size();
@@ -517,10 +522,31 @@ bool validateEmbeddingCacheIntegrity(const EmbeddingCacheDocument& doc, std::str
         if (err) *err = "empty content_fingerprint";
         return false;
     }
+    if (doc.embedding_version.empty()) {
+        if (err) *err = "empty embedding_version";
+        return false;
+    }
+    if (doc.backend_id.empty()) {
+        if (err) *err = "empty backend_id";
+        return false;
+    }
+    std::size_t dim0 = 0;
+    bool have_dim = false;
     for (const auto& e : doc.manifest) {
         const auto* v = doc.cache.get(e.embedding_id);
         if (!v) {
             if (err) *err = "manifest id missing from vectors: " + e.embedding_id;
+            return false;
+        }
+        if (v->empty()) {
+            if (err) *err = "empty vector: " + e.embedding_id;
+            return false;
+        }
+        if (!have_dim) {
+            dim0 = v->size();
+            have_dim = true;
+        } else if (v->size() != dim0) {
+            if (err) *err = "inconsistent vector dimensions in cache";
             return false;
         }
         if (e.dim != 0 && e.dim != v->size()) {

@@ -202,7 +202,8 @@ endif()
 # Not linked into libbasic_agent / production engine.
 add_library(grag_core_validation STATIC
     src/grag_core_validation.cpp
-    src/grag_core_validation_runner.cpp)
+    src/grag_core_validation_runner.cpp
+    src/grag_core_validation_score.cpp)
 target_include_directories(grag_core_validation PUBLIC include)
 target_link_libraries(grag_core_validation PUBLIC basic_agent)
 set_target_properties(grag_core_validation PROPERTIES

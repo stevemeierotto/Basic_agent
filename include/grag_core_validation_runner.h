@@ -180,9 +180,17 @@ struct EmbeddingManifestEntry {
 
 struct EmbeddingCacheDocument {
     std::string embedding_version;
+    std::string backend_id;  // e.g. synthetic_hash_v1 | llama_cpp:model
     std::string content_fingerprint;
     std::vector<EmbeddingManifestEntry> manifest;
     FrozenEmbeddingCache cache;
+};
+
+/** Expected frozen-cache identity for fail-closed ingest. */
+struct EmbeddingCacheExpectations {
+    std::string embedding_version;
+    std::string backend_id;
+    std::size_t dim = 0;  // 0 = do not enforce
 };
 
 /** File SHA256 hex. */
@@ -216,7 +224,8 @@ bool synthesizeEmbeddingCache(const std::vector<std::pair<std::string, std::stri
                               int dim,
                               const std::string& embedding_version,
                               EmbeddingCacheDocument* out,
-                              std::string* err);
+                              std::string* err,
+                              const std::string& backend_id = "synthetic_hash_v1");
 
 bool refuseLiveEmbedding(std::string* err);
 
@@ -351,6 +360,175 @@ PanelFEvalBundle runSyntheticPanelFFixture(
     int bootstrap_replicates = kOfficialBootstrapReplicates);
 
 nlohmann::json panelFEvalBundleToJson(const PanelFEvalBundle& b);
+
+// --- Score-from-cache pipeline (research-only) ---
+
+struct CorpusLoadResult {
+    std::vector<ChunkRef> refs;
+    std::map<std::string, std::string> chunk_texts;  // id -> NL text (never labels)
+    std::string chunks_sha256;
+    int n_chunks = 0;
+};
+
+/** Load sealed chunks.jsonl; fail-closed on duplicate/missing ids or empty text. */
+bool loadCorpusChunksJsonl(const std::string& path, CorpusLoadResult* out, std::string* err);
+
+/** Require corpus SHA when scoring against the locked Panel F corpus pin. */
+bool requireCorpusChunksSha(const CorpusLoadResult& corpus,
+                            const std::string& expected_sha,
+                            std::string* err);
+
+/** Load embedding cache JSON file; integrity-validated. */
+bool loadEmbeddingCacheFile(const std::string& path,
+                            EmbeddingCacheDocument* out,
+                            std::string* err);
+
+/** Fail if any CaseSpec embedding id or corpus embedding id is missing from cache. */
+bool requireCacheCoversCases(const EmbeddingCacheDocument& cache,
+                             const std::vector<RunnableCase>& cases,
+                             std::string* err);
+
+/** Fail-closed identity: version, backend, uniform dimension. */
+bool requireCacheMatchesExpectations(const EmbeddingCacheDocument& cache,
+                                     const EmbeddingCacheExpectations& expect,
+                                     std::string* err);
+
+/**
+ * Bind cache manifest content_sha256 to corpus chunk texts and case query/goal
+ * strings. Rejects swapped corpus, swapped prompts, or stale vectors.
+ */
+bool requireCacheContentBinding(const EmbeddingCacheDocument& cache,
+                                const CorpusLoadResult& corpus,
+                                const std::vector<RunnableCase>& cases,
+                                std::string* err);
+
+/**
+ * Official benchmark designation gate. Synthetic fixtures and unverified
+ * provenance always yield false.
+ */
+bool designateOfficialBenchmarkResult(bool synthetic_fixture,
+                                      bool locked_pins_match,
+                                      bool corpus_sha_pinned,
+                                      bool cache_provenance_verified,
+                                      bool official_statistical_config);
+
+nlohmann::json bootstrapDrawPlanToJson(const BootstrapDrawPlan& plan, const std::string& frame_id);
+std::string bootstrapDrawPlanContentSha(const BootstrapDrawPlan& plan);
+
+struct SensitivitySlice {
+    std::string slice_id;  // primary | full_only | partial_only
+    int n_cases = 0;
+    float mean_delta_ndcg = 0.f;
+    // Descriptive only — not an alternate SUPPORT gate (addendum D-E3).
+};
+
+struct ScoreFromCacheResult {
+    bool synthetic_fixture = false;
+    bool official_statistical_config = false;
+    bool official_benchmark_result = false;
+    bool cache_provenance_verified = false;
+    bool locked_pins_match = false;
+    bool corpus_sha_pinned = false;
+    SealPins pins;
+    std::string cache_fingerprint;
+    std::string embedding_version;
+    std::string backend_id;
+    std::vector<RunnableCase> cases;
+    std::vector<BootstrapUnit> primary_units;
+    std::vector<BootstrapUnit> m_interf_units;
+    BootstrapDrawPlan primary_draw_plan;
+    BootstrapDrawPlan m_interf_draw_plan;
+    std::vector<CaseArmRegimeResult> per_case;
+    std::vector<AggregateContrast> aggregates;
+    std::vector<SensitivitySlice> sensitivity;  // P1 R-FULL slices
+    std::map<std::string, float> category_mean_delta_p1_rfull;
+    bool isolation_pass = false;
+    bool freeze_ok = false;
+    std::string package_content_fingerprint;  // hash of deterministic artifact payload
+};
+
+/**
+ * Shared execution path notes (synthetic vs official sealed):
+ * Same core: evaluateCase, rankCase, delta collection, stratified/M-INTERF
+ * draw plans, classifyContrast, sensitivity, package fingerprint.
+ * Fixture-only bypasses: no real seal IO; no corpus SHA pin; synthetic pin
+ * placeholders; freeze_ok is fixture-internal only; never sets
+ * official_benchmark_result.
+ */
+struct ScoreFromCacheConfig {
+    std::string label_seal_dir;
+    std::string corpus_chunks_path;
+    std::string embedding_cache_path;
+    std::string output_dir;
+    uint64_t bootstrap_seed = kOfficialBootstrapSeed;
+    int bootstrap_replicates = kOfficialBootstrapReplicates;
+    /** When true, refuse unless seed/B match locked official stats. */
+    bool require_official_stats = true;
+    /**
+     * Synthetic panel-population fixture: does not read real seals/embeddings;
+     * tags artifacts as non-benchmark. Still may use official seed/B.
+     */
+    bool synthetic_panel_fixture = false;
+    /** When scoring real sealed corpus, enforce kCorpusChunksSha256. */
+    bool enforce_corpus_sha_pin = true;
+    /** Optional identity pin for frozen cache (enforced when fields non-empty / dim>0). */
+    EmbeddingCacheExpectations cache_expect;
+};
+
+/**
+ * Full A0/A1/A2 × R-FULL/R-POOL score-from-cache (or synthetic fixture) pipeline.
+ * Fail-closed on missing/corrupt/incomplete inputs.
+ */
+bool runScoreFromCache(const ScoreFromCacheConfig& cfg,
+                       ScoreFromCacheResult* out,
+                       std::string* err);
+
+/** Write reproducible package: reports, draw plans, manifest, SHA256SUMS. */
+bool writeScoreFromCachePackage(const ScoreFromCacheResult& result,
+                                const std::string& output_dir,
+                                std::string* err);
+
+/**
+ * Build isolated synthetic panel matching locked population structure:
+ * 100 cases, 99 primary, 79 units, 9 M-INTERF pairs, GCE, unscored DIST control.
+ * Known planted A1 lift on REQ stratum for numerical checks.
+ */
+bool buildSyntheticOfficialPopulationFixture(CorpusLoadResult* corpus,
+                                             EmbeddingCacheDocument* cache,
+                                             std::vector<RunnableCase>* cases,
+                                             std::string* err);
+
+/**
+ * Shared scoring/aggregation core used by sealed and synthetic score-from-cache.
+ * Does not load seals; caller supplies cases + cache + units config.
+ */
+bool scoreLoadedCases(const FrozenEmbeddingCache& cache,
+                      const std::vector<RunnableCase>& cases,
+                      uint64_t bootstrap_seed,
+                      int bootstrap_replicates,
+                      bool freeze_ok,
+                      ScoreFromCacheResult* out,
+                      std::string* err);
+
+enum class PlantedAggregateKind {
+    Support,
+    NullEquivalent,
+    FailHarm,
+    InconclusiveFreeze
+};
+
+/**
+ * End-to-end planted aggregate outcomes via scoreLoadedCases (same aggregation
+ * path as score-from-cache). Uses compact synthetic cases; not Panel F seals.
+ */
+bool runPlantedAggregateOutcomeFixture(PlantedAggregateKind kind,
+                                       ScoreFromCacheResult* out,
+                                       std::string* err);
+
+/** R-FULL hits essential outside dense-Q top-40; R-POOL cannot. */
+bool runPoolExclusionFixture(RankResult* r_full_a1,
+                             RankResult* r_pool_a1,
+                             std::string* err);
 
 }  // namespace GragCoreValidation
 }  // namespace Thoth
