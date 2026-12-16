@@ -9,7 +9,7 @@
 
 #include "../include/grag_core_validation.h"
 
-#include "../include/alp_sha256.h"
+#include "../include/benchmark_environment.h"
 #include "../include/grag_scorer.h"
 
 #include <algorithm>
