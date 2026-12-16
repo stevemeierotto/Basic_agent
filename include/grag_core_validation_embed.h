@@ -42,11 +42,23 @@ inline constexpr const char* kEmbedProgressSchema = "grag_core_validation_embed_
 inline constexpr const char* kDefaultPooling = "mean";           // GGUF nomic-bert.pooling_type=1
 inline constexpr const char* kDefaultNormalization = "l2";     // server embd_normalize=2 + client L2
 inline constexpr const char* kRuntimeCapacityUnverified =
-    "unverified; server probe deferred until isolated research server authorized";
+    "unverified; research runtime observation + operator attestation required";
 
 /** Observed Anubis host model file (thoth-model-transfer); confirm volume mount at run time. */
 inline constexpr const char* kObservedNomicGgufSha256 =
     "d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac";
+
+/** Isolated research-only embed sidecar (owner-established). Never production :8081. */
+inline constexpr const char* kResearchEmbedBaseUrlDefault = "http://127.0.0.1:8083";
+inline constexpr const char* kPinnedLlamaCppServerImageDigest =
+    "sha256:823b6f019cafbee8878dfdd0d4750eae4f81dfafb60dc1fbefb66794a59903c8";
+inline constexpr const char* kResearchEmbedRuntimeSchema =
+    "grag_core_validation_embed_runtime_v1";
+inline constexpr int kResearchRequiredNCtx = 2048;
+inline constexpr int kResearchRequiredNUbatch = 2048;
+inline constexpr int kResearchRequiredNBatch = 2048;
+inline constexpr int kResearchRequiredParallelSlots = 1;
+inline constexpr int kCorpusMaxTokenTarget = 1112;  // Panel F reported max; synthetic probe floor
 
 enum class EmbedRole { Query, Goal, Document };
 
@@ -178,10 +190,82 @@ std::string embedProgressRowIntegritySha256(const std::string& identity_fp,
 
 /**
  * Official live embedding / freeze gate: declared capacities must be matched by
- * verified effective runtime values. Server probe remains deferred.
+ * verified effective runtime values (observed + attested). Declared values alone
+ * never satisfy this gate.
  */
 bool requireVerifiedRuntimeCapacityForOfficialLive(const EmbedModelIdentity& m,
                                                    std::string* err);
+
+/**
+ * HTTP-observable research runtime facts. Never invent ubatch/batch/pooling/SHA
+ * here — those require operator attestation when not exposed by the server.
+ */
+struct EmbedRuntimeObservation {
+    std::string embed_base_url;
+    bool health_ok = false;
+    int observed_n_ctx = 0;
+    int observed_total_slots = 0;
+    std::string observed_model_path;
+    std::string observed_build_info;
+    int observed_probe_dim = 0;
+    float observed_probe_l2 = 0.f;
+    bool observed_probe_l2_unit = false;
+};
+
+/**
+ * Operator-attested settings that /props does not expose (or cannot prove).
+ * Must be supplied explicitly; never copied from declared plan fields.
+ */
+struct EmbedRuntimeAttestation {
+    int attested_llama_n_batch = 0;
+    int attested_llama_n_ubatch = 0;
+    std::string attested_pooling;
+    std::string attested_normalization;
+    bool attested_embd_normalize_2 = false;
+    bool attested_nomic_prefixes_off = false;
+    std::string attested_model_file_sha256;
+    std::string attested_image_digest;
+    std::string attested_container_name;
+};
+
+struct EmbedRuntimeVerification {
+    std::string schema = kResearchEmbedRuntimeSchema;
+    EmbedRuntimeObservation observation;
+    EmbedRuntimeAttestation attestation;
+    /** Declared capacities the operator intends the plan to use (must match obs/attest). */
+    int declared_llama_n_ctx = 0;
+    int declared_llama_n_ubatch = 0;
+    bool verified = false;
+    std::string status;
+};
+
+/** Normalize and validate research-only embed base URL (reject prod/Ollama). */
+bool normalizeResearchEmbedBaseUrl(const std::string& raw, std::string* out, std::string* err);
+bool isForbiddenNonResearchEmbedUrl(const std::string& url);
+
+bool observeResearchEmbedRuntime(const std::string& embed_base_url,
+                                 EmbedRuntimeObservation* out,
+                                 std::string* err);
+
+/**
+ * Bind verified runtime identity. Observable fields come only from observation;
+ * ubatch/batch/pooling/SHA/image come only from attestation. Declared values are
+ * compared — never silently written into verified_* fields.
+ */
+bool verifyAndBindResearchEmbedRuntime(const EmbedRuntimeObservation& observed,
+                                       const EmbedRuntimeAttestation& attested,
+                                       int declared_n_ctx,
+                                       int declared_n_ubatch,
+                                       EmbedRuntimeVerification* out,
+                                       EmbedModelIdentity* model_inout,
+                                       std::string* err);
+
+bool writeEmbedRuntimeVerification(const EmbedRuntimeVerification& v,
+                                   const std::string& path,
+                                   std::string* err);
+bool loadEmbedRuntimeVerification(const std::string& path,
+                                  EmbedRuntimeVerification* out,
+                                  std::string* err);
 
 nlohmann::json embedGenerationPlanToJson(const EmbedGenerationPlan& plan);
 bool writeEmbedGenerationPlan(const EmbedGenerationPlan& plan,
@@ -190,6 +274,24 @@ bool writeEmbedGenerationPlan(const EmbedGenerationPlan& plan,
 bool loadEmbedGenerationPlan(const std::string& path,
                              EmbedGenerationPlan* out,
                              std::string* err);
+
+/**
+ * Rebuild representative_text from authoritative corpus + adjudication packet via
+ * buildPanelFEmbedGenerationPlan. Plan artifact must not carry corpus text.
+ * Fail-closed unless rebuilt plan exactly matches frozen identity, content/truncated
+ * hashes, dedupe keys, embedding_id populations, and counts.
+ */
+bool rehydrateEmbedGenerationPlanFromSources(const EmbedGenerationPlan& frozen_plan,
+                                             const std::string& corpus_chunks_path,
+                                             const std::string& adjudication_packet_path,
+                                             EmbedGenerationPlan* out,
+                                             std::string* err);
+
+bool loadAndRehydrateEmbedGenerationPlan(const std::string& plan_path,
+                                         const std::string& corpus_chunks_path,
+                                         const std::string& adjudication_packet_path,
+                                         EmbedGenerationPlan* out,
+                                         std::string* err);
 
 /** One bound progress vector row. */
 struct EmbedProgressRow {
@@ -230,6 +332,18 @@ using EmbedBatchFn = std::function<bool(const std::vector<std::string>& truncate
                                         std::vector<std::vector<float>>* vectors_out,
                                         std::string* err)>;
 
+/** LlamaServerClient batch adapter for research live generation. */
+EmbedBatchFn makeLlamaServerEmbedBatchFn(const std::string& embed_base_url,
+                                         const std::string& model_name);
+
+/**
+ * Authorized synthetic live probes against the research endpoint (not Panel F).
+ * Checks dim/L2, small batch, >512-token input, and >=1112-token input.
+ */
+bool runLiveEmbedSyntheticProbe(const std::string& embed_base_url,
+                                const EmbedRuntimeVerification& runtime,
+                                std::string* err);
+
 struct EmbedRunConfig {
     bool allow_live_embed = false;  // real inference — refused unless true AND provider set
     bool use_mock_provider = true;  // synthetic vectors for verification
@@ -238,15 +352,19 @@ struct EmbedRunConfig {
 };
 
 /**
- * Execute plan with mock or injected provider. Real live EmbeddingEngine calls are
- * refused unless allow_live_embed, verified runtime capacity, and a non-null live_fn
- * are supplied (live path not authorized in this phase).
+ * Execute plan with mock or injected provider. Live path requires allow_live_embed,
+ * verified runtime capacity on the plan model, and a non-null live_fn.
  */
 bool runEmbedGeneration(const EmbedGenerationPlan& plan,
                         const EmbedRunConfig& cfg,
                         EmbeddingCacheDocument* cache_out,
                         std::string* err,
                         EmbedBatchFn live_fn = nullptr);
+
+/** Refuse Panel F-scale live generation unless explicitly authorized separately. */
+bool requirePanelFLiveGenerationAuthorized(const EmbedGenerationPlan& plan,
+                                           bool panel_f_live_authorized,
+                                           std::string* err);
 
 /** Estimate workload (no I/O). */
 struct EmbedWorkloadEstimate {
@@ -271,6 +389,16 @@ bool runMockEmbedFreezeCompatibilityFixture(std::string* err);
  * resume == uninterrupted fingerprint.
  */
 bool runMockEmbedProgressIdentityFixture(std::string* err);
+
+/** Offline: research URL allowlist / production+Ollama rejection. */
+bool runResearchEmbedEndpointIsolationFixture(std::string* err);
+
+/**
+ * Mock --embed-from-plan path on sealed Panel F sources: rehydrate, counts,
+ * shared-query dedupe, interrupt/resume fingerprint, altered-source fail-closed,
+ * score-loader compatibility. No live embeddings.
+ */
+bool runMockEmbedFromPlanRehydrateFixture(std::string* err);
 
 }  // namespace GragCoreValidation
 }  // namespace Thoth

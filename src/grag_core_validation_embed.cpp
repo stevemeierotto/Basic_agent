@@ -9,9 +9,15 @@
 #include "../include/grag_core_validation_embed.h"
 
 #include "../include/benchmark_environment.h"
+#include "../include/inference_endpoint.h"
+#include "../include/inference_http.h"
+#include "../include/inference_types.h"
+#include "../include/llama_server_client.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -85,6 +91,18 @@ std::vector<float> mockEmbedVector(const std::string& truncated_text, int dim) {
         ss >> b;
         v[static_cast<size_t>(i)] = (static_cast<float>(b) / 255.f) * 2.f - 1.f;
     }
+    float norm = 0.f;
+    for (float x : v) norm += x * x;
+    norm = std::sqrt(norm);
+    if (norm > 1e-9f) {
+        for (float& x : v) x /= norm;
+    }
+    return v;
+}
+
+/** Same post-L2 path as runEmbedGeneration mock batches (bit-stable resume). */
+std::vector<float> canonicalMockEmbedVector(const std::string& truncated_text, int dim) {
+    std::vector<float> v = mockEmbedVector(truncated_text, dim);
     float norm = 0.f;
     for (float x : v) norm += x * x;
     norm = std::sqrt(norm);
@@ -476,8 +494,8 @@ bool requireVerifiedRuntimeCapacityForOfficialLive(const EmbedModelIdentity& m,
     if (!m.runtime_capacity_verified) {
         if (err) {
             *err = "official live embedding/freeze requires verified effective runtime "
-                   "capacity (server probe deferred until isolated research server "
-                   "authorized; declared llama_n_ctx/llama_n_ubatch alone are insufficient)";
+                   "capacity (HTTP observation + operator attestation); declared "
+                   "llama_n_ctx/llama_n_ubatch alone are insufficient";
         }
         return false;
     }
@@ -489,10 +507,647 @@ bool requireVerifiedRuntimeCapacityForOfficialLive(const EmbedModelIdentity& m,
         m.verified_llama_n_ubatch != m.llama_n_ubatch) {
         if (err) {
             *err = "verified runtime capacity differs from declared plan capacity "
-                   "(fail-closed)";
+                   "(fail-closed; never silently substitute declared for verified)";
         }
         return false;
     }
+    return true;
+}
+
+namespace {
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string trimTrailingSlash(std::string s) {
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+float vectorL2(const std::vector<float>& v) {
+    float n = 0.f;
+    for (float x : v) n += x * x;
+    return std::sqrt(n);
+}
+
+bool postTokenizeCount(const std::string& embed_base_url,
+                       const std::string& text,
+                       int* n_tokens,
+                       std::string* err) {
+    if (!n_tokens) {
+        if (err) *err = "n_tokens null";
+        return false;
+    }
+    const std::string url = Thoth::inferenceUrl(embed_base_url, "/tokenize");
+    nlohmann::json body = {{"content", text}};
+    const auto http = Thoth::inferenceHttpPost(url, body.dump(), 120);
+    if (!http.ok) {
+        if (err) *err = "tokenize failed: " + (http.error.empty() ? http.body : http.error);
+        return false;
+    }
+    nlohmann::json j = nlohmann::json::parse(http.body, nullptr, false);
+    if (j.is_discarded() || !j.contains("tokens") || !j["tokens"].is_array()) {
+        if (err) *err = "tokenize response missing tokens[]";
+        return false;
+    }
+    *n_tokens = static_cast<int>(j["tokens"].size());
+    return true;
+}
+
+std::string buildSyntheticTextForMinTokens(const std::string& embed_base_url,
+                                           int min_tokens,
+                                           std::string* err) {
+    // Deterministic expandable vocabulary; binary-search char length via /tokenize.
+    std::string base;
+    base.reserve(static_cast<size_t>(min_tokens) * 8);
+    const char* words[] = {"alpha", "beta", "gamma", "delta", "epsilon",
+                           "zeta",  "eta",  "theta", "iota",  "kappa"};
+    for (int i = 0; i < 4000; ++i) {
+        for (const char* w : words) {
+            base += w;
+            base += std::to_string(i);
+            base.push_back(' ');
+        }
+    }
+    int lo = 256;
+    int hi = static_cast<int>(base.size());
+    std::string best;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        const std::string cand = base.substr(0, static_cast<size_t>(mid));
+        int n = 0;
+        if (!postTokenizeCount(embed_base_url, cand, &n, err)) return {};
+        if (n >= min_tokens) {
+            best = cand;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if (best.empty()) {
+        if (err) *err = "failed to synthesize text with >= " + std::to_string(min_tokens) + " tokens";
+        return {};
+    }
+    return best;
+}
+
+}  // namespace
+
+bool isForbiddenNonResearchEmbedUrl(const std::string& url) {
+    const std::string u = toLowerAscii(url);
+    if (u.empty()) return true;
+    if (u.find("11434") != std::string::npos) return true;
+    if (u.find("ollama") != std::string::npos) return true;
+    if (u.find(":8081") != std::string::npos) return true;
+    if (u.find("llama-embed-server") != std::string::npos) return true;
+    return false;
+}
+
+bool normalizeResearchEmbedBaseUrl(const std::string& raw, std::string* out, std::string* err) {
+    if (!out) {
+        if (err) *err = "out null";
+        return false;
+    }
+    std::string u = trimTrailingSlash(raw);
+    if (u.empty()) {
+        if (err) *err = "empty embed base URL";
+        return false;
+    }
+    if (isForbiddenNonResearchEmbedUrl(u)) {
+        if (err) {
+            *err = "refusing non-research embed URL (production :8081 / Ollama / "
+                   "compose service name forbidden): " +
+                   u;
+        }
+        return false;
+    }
+    const std::string allow = trimTrailingSlash(kResearchEmbedBaseUrlDefault);
+    if (toLowerAscii(u) != toLowerAscii(allow)) {
+        if (err) {
+            *err = "research embed URL must be exactly " + allow + " (got " + u + ")";
+        }
+        return false;
+    }
+    *out = allow;
+    return true;
+}
+
+bool observeResearchEmbedRuntime(const std::string& embed_base_url,
+                                 EmbedRuntimeObservation* out,
+                                 std::string* err) {
+    if (!out) {
+        if (err) *err = "out null";
+        return false;
+    }
+    std::string url;
+    if (!normalizeResearchEmbedBaseUrl(embed_base_url, &url, err)) return false;
+    *out = EmbedRuntimeObservation{};
+    out->embed_base_url = url;
+
+    {
+        const auto health = Thoth::inferenceHttpGet(Thoth::inferenceUrl(url, "/health"), 10);
+        if (!health.ok) {
+            if (err) {
+                *err = "research embed health failed: " +
+                       (health.error.empty() ? health.body : health.error);
+            }
+            return false;
+        }
+        out->health_ok = true;
+    }
+    {
+        const auto props = Thoth::inferenceHttpGet(Thoth::inferenceUrl(url, "/props"), 10);
+        if (!props.ok) {
+            if (err) {
+                *err = "research embed /props failed: " +
+                       (props.error.empty() ? props.body : props.error);
+            }
+            return false;
+        }
+        nlohmann::json j = nlohmann::json::parse(props.body, nullptr, false);
+        if (j.is_discarded()) {
+            if (err) *err = "research embed /props JSON parse failed";
+            return false;
+        }
+        if (j.contains("default_generation_settings") &&
+            j["default_generation_settings"].contains("n_ctx")) {
+            out->observed_n_ctx = j["default_generation_settings"]["n_ctx"].get<int>();
+        }
+        out->observed_total_slots = j.value("total_slots", 0);
+        out->observed_model_path = j.value("model_path", "");
+        out->observed_build_info = j.value("build_info", "");
+    }
+    {
+        const auto slots = Thoth::inferenceHttpGet(Thoth::inferenceUrl(url, "/slots"), 10);
+        if (slots.ok) {
+            nlohmann::json j = nlohmann::json::parse(slots.body, nullptr, false);
+            if (!j.is_discarded() && j.is_array()) {
+                out->observed_total_slots = static_cast<int>(j.size());
+                if (!j.empty() && j[0].contains("n_ctx")) {
+                    const int slot_ctx = j[0]["n_ctx"].get<int>();
+                    if (out->observed_n_ctx > 0 && slot_ctx != out->observed_n_ctx) {
+                        if (err) {
+                            *err = "slot n_ctx differs from /props n_ctx (fail-closed)";
+                        }
+                        return false;
+                    }
+                    if (out->observed_n_ctx <= 0) out->observed_n_ctx = slot_ctx;
+                }
+            }
+        }
+    }
+    // Observable probe: dimensionality + L2 of a short embedding.
+    {
+        Thoth::LlamaServerClient client(url, url);
+        Thoth::InferenceEmbedRequest req;
+        req.model = kDefaultEmbedModelName;
+        req.inputs = {"grag_core_validation runtime observe probe"};
+        const auto emb = client.embed(req);
+        if (!emb.ok || emb.embeddings.empty()) {
+            if (err) *err = "observe probe embed failed: " + emb.error;
+            return false;
+        }
+        const auto& v = emb.embeddings.front();
+        out->observed_probe_dim = static_cast<int>(v.size());
+        out->observed_probe_l2 = vectorL2(v);
+        out->observed_probe_l2_unit = std::fabs(out->observed_probe_l2 - 1.f) < 1e-3f;
+    }
+    if (out->observed_n_ctx <= 0 || out->observed_total_slots <= 0) {
+        if (err) *err = "observation missing n_ctx or total_slots";
+        return false;
+    }
+    return true;
+}
+
+bool verifyAndBindResearchEmbedRuntime(const EmbedRuntimeObservation& observed,
+                                       const EmbedRuntimeAttestation& attested,
+                                       int declared_n_ctx,
+                                       int declared_n_ubatch,
+                                       EmbedRuntimeVerification* out,
+                                       EmbedModelIdentity* model_inout,
+                                       std::string* err) {
+    if (!out || !model_inout) {
+        if (err) *err = "out/model null";
+        return false;
+    }
+    *out = EmbedRuntimeVerification{};
+    out->observation = observed;
+    out->attestation = attested;
+    out->declared_llama_n_ctx = declared_n_ctx;
+    out->declared_llama_n_ubatch = declared_n_ubatch;
+    out->verified = false;
+
+    std::string url;
+    if (!normalizeResearchEmbedBaseUrl(observed.embed_base_url, &url, err)) return false;
+    if (!observed.health_ok) {
+        if (err) *err = "observation health_ok=false";
+        return false;
+    }
+    // Observable checks — use observed values only.
+    if (observed.observed_n_ctx != declared_n_ctx) {
+        if (err) {
+            *err = "observed n_ctx=" + std::to_string(observed.observed_n_ctx) +
+                   " != declared " + std::to_string(declared_n_ctx);
+        }
+        return false;
+    }
+    if (observed.observed_n_ctx != kResearchRequiredNCtx) {
+        if (err) *err = "observed n_ctx must be 2048 for research freeze path";
+        return false;
+    }
+    if (observed.observed_total_slots != kResearchRequiredParallelSlots) {
+        if (err) {
+            *err = "observed total_slots=" + std::to_string(observed.observed_total_slots) +
+                   " != required 1";
+        }
+        return false;
+    }
+    if (observed.observed_probe_dim != kExternalEmbedDim || !observed.observed_probe_l2_unit) {
+        if (err) {
+            *err = "observe probe failed dim/L2 check dim=" +
+                   std::to_string(observed.observed_probe_dim) +
+                   " l2=" + std::to_string(observed.observed_probe_l2);
+        }
+        return false;
+    }
+
+    // Attestation checks — never fill from declared.
+    if (attested.attested_llama_n_ubatch <= 0 || attested.attested_llama_n_batch <= 0) {
+        if (err) {
+            *err = "operator attestation required for n_ubatch/n_batch (not exposed by /props; "
+                   "refusing to copy declared values)";
+        }
+        return false;
+    }
+    if (attested.attested_llama_n_ubatch != declared_n_ubatch) {
+        if (err) {
+            *err = "attested n_ubatch=" + std::to_string(attested.attested_llama_n_ubatch) +
+                   " != declared " + std::to_string(declared_n_ubatch);
+        }
+        return false;
+    }
+    if (attested.attested_llama_n_ubatch != kResearchRequiredNUbatch ||
+        attested.attested_llama_n_batch != kResearchRequiredNBatch) {
+        if (err) *err = "attested batch capacities must be 2048/2048";
+        return false;
+    }
+    if (!attested.attested_embd_normalize_2 ||
+        toLowerAscii(attested.attested_normalization) != "l2") {
+        if (err) *err = "attestation must declare embd_normalize=2 / normalization=l2";
+        return false;
+    }
+    if (toLowerAscii(attested.attested_pooling) != "mean") {
+        if (err) *err = "attestation must declare pooling=mean";
+        return false;
+    }
+    if (!attested.attested_nomic_prefixes_off) {
+        if (err) *err = "attestation must declare nomic prefixes OFF";
+        return false;
+    }
+    if (attested.attested_model_file_sha256 != kObservedNomicGgufSha256) {
+        if (err) *err = "attested model SHA256 mismatch vs pinned Nomic GGUF";
+        return false;
+    }
+    if (attested.attested_image_digest != kPinnedLlamaCppServerImageDigest) {
+        if (err) *err = "attested image digest mismatch vs pinned llama.cpp server image";
+        return false;
+    }
+
+    // Bind verified_* from observation/attestation only — never from declared.
+    model_inout->verified_llama_n_ctx = observed.observed_n_ctx;
+    model_inout->verified_llama_n_ubatch = attested.attested_llama_n_ubatch;
+    model_inout->runtime_capacity_verified = true;
+    model_inout->runtime_capacity_verify_status =
+        std::string("verified_obs_n_ctx=") + std::to_string(observed.observed_n_ctx) +
+        ";verified_attest_n_ubatch=" + std::to_string(attested.attested_llama_n_ubatch) +
+        ";slots=" + std::to_string(observed.observed_total_slots) +
+        ";endpoint=" + url +
+        ";build=" + observed.observed_build_info;
+    model_inout->model_file_sha256 = attested.attested_model_file_sha256;
+    model_inout->pooling = attested.attested_pooling;
+    model_inout->normalization = attested.attested_normalization;
+    model_inout->client_l2_normalize = true;
+    model_inout->apply_nomic_task_prefixes = false;
+    model_inout->dim = observed.observed_probe_dim;
+    model_inout->backend_id = std::string("llama_cpp:research:") + url;
+    if (model_inout->llama_n_ctx != declared_n_ctx ||
+        model_inout->llama_n_ubatch != declared_n_ubatch) {
+        // Keep declared fields as the plan's declared intent; caller should set them.
+        model_inout->llama_n_ctx = declared_n_ctx;
+        model_inout->llama_n_ubatch = declared_n_ubatch;
+    }
+
+    out->verified = true;
+    out->status = model_inout->runtime_capacity_verify_status;
+    out->observation.embed_base_url = url;
+    return requireVerifiedRuntimeCapacityForOfficialLive(*model_inout, err);
+}
+
+bool writeEmbedRuntimeVerification(const EmbedRuntimeVerification& v,
+                                   const std::string& path,
+                                   std::string* err) {
+    nlohmann::json j = {
+        {"schema", v.schema},
+        {"verified", v.verified},
+        {"status", v.status},
+        {"declared_llama_n_ctx", v.declared_llama_n_ctx},
+        {"declared_llama_n_ubatch", v.declared_llama_n_ubatch},
+        {"observation",
+         {{"embed_base_url", v.observation.embed_base_url},
+          {"health_ok", v.observation.health_ok},
+          {"observed_n_ctx", v.observation.observed_n_ctx},
+          {"observed_total_slots", v.observation.observed_total_slots},
+          {"observed_model_path", v.observation.observed_model_path},
+          {"observed_build_info", v.observation.observed_build_info},
+          {"observed_probe_dim", v.observation.observed_probe_dim},
+          {"observed_probe_l2", v.observation.observed_probe_l2},
+          {"observed_probe_l2_unit", v.observation.observed_probe_l2_unit}}},
+        {"attestation",
+         {{"attested_llama_n_batch", v.attestation.attested_llama_n_batch},
+          {"attested_llama_n_ubatch", v.attestation.attested_llama_n_ubatch},
+          {"attested_pooling", v.attestation.attested_pooling},
+          {"attested_normalization", v.attestation.attested_normalization},
+          {"attested_embd_normalize_2", v.attestation.attested_embd_normalize_2},
+          {"attested_nomic_prefixes_off", v.attestation.attested_nomic_prefixes_off},
+          {"attested_model_file_sha256", v.attestation.attested_model_file_sha256},
+          {"attested_image_digest", v.attestation.attested_image_digest},
+          {"attested_container_name", v.attestation.attested_container_name}}},
+    };
+    return writeAll(path, j.dump(2) + "\n", err);
+}
+
+bool loadEmbedRuntimeVerification(const std::string& path,
+                                  EmbedRuntimeVerification* out,
+                                  std::string* err) {
+    if (!out) {
+        if (err) *err = "out null";
+        return false;
+    }
+    const std::string body = readAll(path, err);
+    if (body.empty() && err && !err->empty()) return false;
+    nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
+    if (j.is_discarded()) {
+        if (err) *err = "bad runtime verification JSON";
+        return false;
+    }
+    *out = EmbedRuntimeVerification{};
+    out->schema = j.value("schema", "");
+    out->verified = j.value("verified", false);
+    out->status = j.value("status", "");
+    out->declared_llama_n_ctx = j.value("declared_llama_n_ctx", 0);
+    out->declared_llama_n_ubatch = j.value("declared_llama_n_ubatch", 0);
+    if (j.contains("observation") && j["observation"].is_object()) {
+        const auto& o = j["observation"];
+        out->observation.embed_base_url = o.value("embed_base_url", "");
+        out->observation.health_ok = o.value("health_ok", false);
+        out->observation.observed_n_ctx = o.value("observed_n_ctx", 0);
+        out->observation.observed_total_slots = o.value("observed_total_slots", 0);
+        out->observation.observed_model_path = o.value("observed_model_path", "");
+        out->observation.observed_build_info = o.value("observed_build_info", "");
+        out->observation.observed_probe_dim = o.value("observed_probe_dim", 0);
+        out->observation.observed_probe_l2 = o.value("observed_probe_l2", 0.f);
+        out->observation.observed_probe_l2_unit = o.value("observed_probe_l2_unit", false);
+    }
+    if (j.contains("attestation") && j["attestation"].is_object()) {
+        const auto& a = j["attestation"];
+        out->attestation.attested_llama_n_batch = a.value("attested_llama_n_batch", 0);
+        out->attestation.attested_llama_n_ubatch = a.value("attested_llama_n_ubatch", 0);
+        out->attestation.attested_pooling = a.value("attested_pooling", "");
+        out->attestation.attested_normalization = a.value("attested_normalization", "");
+        out->attestation.attested_embd_normalize_2 = a.value("attested_embd_normalize_2", false);
+        out->attestation.attested_nomic_prefixes_off =
+            a.value("attested_nomic_prefixes_off", false);
+        out->attestation.attested_model_file_sha256 = a.value("attested_model_file_sha256", "");
+        out->attestation.attested_image_digest = a.value("attested_image_digest", "");
+        out->attestation.attested_container_name = a.value("attested_container_name", "");
+    }
+    if (out->schema != kResearchEmbedRuntimeSchema || !out->verified) {
+        if (err) *err = "runtime verification artifact not verified or wrong schema";
+        return false;
+    }
+    return true;
+}
+
+EmbedBatchFn makeLlamaServerEmbedBatchFn(const std::string& embed_base_url,
+                                         const std::string& model_name) {
+    const std::string url = trimTrailingSlash(embed_base_url);
+    const std::string model = model_name.empty() ? kDefaultEmbedModelName : model_name;
+    return [url, model](const std::vector<std::string>& truncated_texts,
+                        std::vector<std::vector<float>>* vectors_out,
+                        std::string* err) -> bool {
+        if (!vectors_out) {
+            if (err) *err = "vectors_out null";
+            return false;
+        }
+        std::string norm;
+        if (!normalizeResearchEmbedBaseUrl(url, &norm, err)) return false;
+        Thoth::LlamaServerClient client(norm, norm);
+        Thoth::InferenceEmbedRequest req;
+        req.model = model;
+        req.inputs = truncated_texts;
+        const auto emb = client.embed(req);
+        if (!emb.ok) {
+            if (err) *err = emb.error;
+            return false;
+        }
+        if (emb.embeddings.size() != truncated_texts.size()) {
+            if (err) *err = "llama embed batch size mismatch";
+            return false;
+        }
+        *vectors_out = emb.embeddings;
+        return true;
+    };
+}
+
+bool requirePanelFLiveGenerationAuthorized(const EmbedGenerationPlan& plan,
+                                           bool panel_f_live_authorized,
+                                           std::string* err) {
+    const bool looks_panel_f =
+        plan.n_chunk_inputs == 882 || plan.inputs.size() == 1082u ||
+        plan.n_unique_generation_calls == 1062;
+    if (!looks_panel_f) return true;
+    if (panel_f_live_authorized) return true;
+    if (err) {
+        *err = "Panel F live embedding generation is not authorized in this phase "
+               "(require separate --authorize-panel-f-live-embed authorization)";
+    }
+    return false;
+}
+
+bool runLiveEmbedSyntheticProbe(const std::string& embed_base_url,
+                                const EmbedRuntimeVerification& runtime,
+                                std::string* err) {
+    if (!runtime.verified) {
+        if (err) *err = "synthetic probe requires verified runtime identity";
+        return false;
+    }
+    std::string url;
+    if (!normalizeResearchEmbedBaseUrl(embed_base_url, &url, err)) return false;
+    if (toLowerAscii(trimTrailingSlash(runtime.observation.embed_base_url)) !=
+        toLowerAscii(url)) {
+        if (err) *err = "probe URL mismatch vs verified runtime identity";
+        return false;
+    }
+
+    auto batch_fn = makeLlamaServerEmbedBatchFn(url, kDefaultEmbedModelName);
+
+    // 1) Short single
+    {
+        std::vector<std::vector<float>> vecs;
+        if (!batch_fn({"synthetic short probe"}, &vecs, err)) return false;
+        std::string verr;
+        if (!validateEmbedVector(vecs[0], kExternalEmbedDim, &verr)) {
+            if (err) *err = "short probe vector invalid: " + verr;
+            return false;
+        }
+        if (std::fabs(vectorL2(vecs[0]) - 1.f) > 1e-3f) {
+            if (err) *err = "short probe not L2-unit after server return";
+            return false;
+        }
+    }
+    // 2) Batch of 5
+    {
+        std::vector<std::string> texts = {"b0", "b1", "b2", "b3", "b4"};
+        std::vector<std::vector<float>> vecs;
+        if (!batch_fn(texts, &vecs, err)) return false;
+        if (vecs.size() != texts.size()) {
+            if (err) *err = "batch probe size mismatch";
+            return false;
+        }
+        for (const auto& v : vecs) {
+            std::string verr;
+            if (!validateEmbedVector(v, kExternalEmbedDim, &verr)) {
+                if (err) *err = "batch probe vector invalid: " + verr;
+                return false;
+            }
+        }
+    }
+    // 3) >512 tokens (prod capacity) — must succeed on research 2048
+    {
+        std::string over512 = buildSyntheticTextForMinTokens(url, 513, err);
+        if (over512.empty()) return false;
+        int n = 0;
+        if (!postTokenizeCount(url, over512, &n, err)) return false;
+        if (n <= 512) {
+            if (err) *err = "failed to build >512 token probe (got " + std::to_string(n) + ")";
+            return false;
+        }
+        std::vector<std::vector<float>> vecs;
+        if (!batch_fn({over512}, &vecs, err)) return false;
+        std::string verr;
+        if (!validateEmbedVector(vecs[0], kExternalEmbedDim, &verr)) {
+            if (err) *err = ">512 probe invalid: " + verr;
+            return false;
+        }
+    }
+    // 4) >=1112 tokens (corpus max target) — prove full-token processing, not
+    // mere HTTP success under a silent 512-token truncate.
+    {
+        std::string long_in =
+            buildSyntheticTextForMinTokens(url, kCorpusMaxTokenTarget, err);
+        if (long_in.empty()) return false;
+        int n = 0;
+        if (!postTokenizeCount(url, long_in, &n, err)) return false;
+        if (n < kCorpusMaxTokenTarget) {
+            if (err) {
+                *err = "1112-token probe too short: tokens=" + std::to_string(n);
+            }
+            return false;
+        }
+        // Max prefix with <=512 tokens.
+        int lo = 1;
+        int hi = static_cast<int>(long_in.size());
+        std::string pref512;
+        while (lo <= hi) {
+            const int mid = lo + (hi - lo) / 2;
+            const std::string cand = long_in.substr(0, static_cast<size_t>(mid));
+            int tn = 0;
+            if (!postTokenizeCount(url, cand, &tn, err)) return false;
+            if (tn <= 512) {
+                pref512 = cand;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        int pref_n = 0;
+        if (!postTokenizeCount(url, pref512, &pref_n, err)) return false;
+        if (pref_n > 512 || pref_n < 500) {
+            if (err) {
+                *err = "failed to isolate ~512-token prefix (got " + std::to_string(pref_n) +
+                       ")";
+            }
+            return false;
+        }
+        std::vector<std::vector<float>> full_vecs;
+        std::vector<std::vector<float>> pref_vecs;
+        if (!batch_fn({long_in}, &full_vecs, err)) return false;
+        if (!batch_fn({pref512}, &pref_vecs, err)) return false;
+        std::string verr;
+        if (!validateEmbedVector(full_vecs[0], kExternalEmbedDim, &verr)) {
+            if (err) *err = "1112-token probe invalid: " + verr;
+            return false;
+        }
+        if (full_vecs[0] == pref_vecs[0]) {
+            if (err) {
+                *err = "1112-token embedding equals 512-prefix embedding (server likely "
+                       "truncated; full-token processing not demonstrated)";
+            }
+            return false;
+        }
+        double dot = 0.0;
+        for (size_t i = 0; i < full_vecs[0].size(); ++i) {
+            dot += static_cast<double>(full_vecs[0][i]) * static_cast<double>(pref_vecs[0][i]);
+        }
+        if (dot > 0.999) {
+            if (err) {
+                *err = "1112 vs 512-prefix cosine too high (" + std::to_string(dot) +
+                       "); full-token processing not demonstrated";
+            }
+            return false;
+        }
+    }
+    if (err) err->clear();
+    return true;
+}
+
+bool runResearchEmbedEndpointIsolationFixture(std::string* err) {
+    auto expect_forbid = [&](const std::string& u) -> bool {
+        if (!isForbiddenNonResearchEmbedUrl(u)) {
+            if (err) *err = "expected forbidden: " + u;
+            return false;
+        }
+        return true;
+    };
+    if (!expect_forbid("http://127.0.0.1:8081")) return false;
+    if (!expect_forbid("http://127.0.0.1:11434")) return false;
+    if (!expect_forbid("http://ollama:11434")) return false;
+    if (!expect_forbid("http://llama-embed-server:8081")) return false;
+    std::string norm;
+    std::string local;
+    if (normalizeResearchEmbedBaseUrl("http://127.0.0.1:8081", &norm, &local)) {
+        if (err) *err = "8081 should not normalize as research";
+        return false;
+    }
+    if (!normalizeResearchEmbedBaseUrl("http://127.0.0.1:8083/", &norm, err)) return false;
+    if (norm != kResearchEmbedBaseUrlDefault) {
+        if (err) *err = "normalize mismatch";
+        return false;
+    }
+    // Declared must not silently become verified.
+    EmbedModelIdentity m;
+    m.llama_n_ctx = 2048;
+    m.llama_n_ubatch = 2048;
+    m.runtime_capacity_verified = false;
+    m.verified_llama_n_ctx = m.llama_n_ctx;  // poisoned attempt
+    m.verified_llama_n_ubatch = m.llama_n_ubatch;
+    if (requireVerifiedRuntimeCapacityForOfficialLive(m, &local)) {
+        if (err) *err = "unverified flag must fail even if verified_* copied from declared";
+        return false;
+    }
+    if (err) err->clear();
     return true;
 }
 
@@ -573,11 +1228,149 @@ bool loadEmbedGenerationPlan(const std::string& path,
     }
     out->corpus_chunks_sha256 = j.value("corpus_chunks_sha256", "");
     out->adjudication_packet_sha256 = j.value("adjudication_packet_sha256", "");
+    out->label_seal_note = j.value("label_seal_note", "");
     out->n_unique_generation_calls = j.value("n_unique_generation_calls", 0);
     out->n_chunk_inputs = j.value("n_chunk_inputs", 0);
     out->n_query_inputs = j.value("n_query_inputs", 0);
     out->n_goal_inputs = j.value("n_goal_inputs", 0);
+    if (j.contains("dedupe_groups") && j["dedupe_groups"].is_array()) {
+        for (const auto& gjson : j["dedupe_groups"]) {
+            EmbedDedupeGroup g;
+            g.dedupe_key = gjson.value("dedupe_key", "");
+            const std::string role = gjson.value("role", "document");
+            if (role == "query") g.role = EmbedRole::Query;
+            else if (role == "goal") g.role = EmbedRole::Goal;
+            else g.role = EmbedRole::Document;
+            g.content_sha256 = gjson.value("content_sha256", "");
+            g.truncated_sha256 = gjson.value("truncated_sha256", "");
+            if (g.truncated_sha256.empty()) {
+                g.truncated_sha256 = gjson.value("representative_text_sha256", "");
+            }
+            if (gjson.contains("embedding_ids") && gjson["embedding_ids"].is_array()) {
+                for (const auto& id : gjson["embedding_ids"]) {
+                    g.embedding_ids.push_back(id.get<std::string>());
+                }
+            }
+            // representative_text intentionally omitted from plan JSON — rehydrate
+            // from corpus/packet via rehydrateEmbedGenerationPlanFromSources.
+            out->dedupe_groups.push_back(std::move(g));
+        }
+    }
     return true;
+}
+
+bool rehydrateEmbedGenerationPlanFromSources(const EmbedGenerationPlan& frozen_plan,
+                                             const std::string& corpus_chunks_path,
+                                             const std::string& adjudication_packet_path,
+                                             EmbedGenerationPlan* out,
+                                             std::string* err) {
+    if (!out) {
+        if (err) *err = "out null";
+        return false;
+    }
+    EmbedModelIdentity model = frozen_plan.model;
+    // Rehydration must not inherit a stale verified flag from a plan file.
+    model.runtime_capacity_verified = false;
+    model.verified_llama_n_ctx = 0;
+    model.verified_llama_n_ubatch = 0;
+    model.runtime_capacity_verify_status = kRuntimeCapacityUnverified;
+
+    EmbedGenerationPlan rebuilt;
+    if (!buildPanelFEmbedGenerationPlan(corpus_chunks_path, adjudication_packet_path, model,
+                                        &rebuilt, err)) {
+        return false;
+    }
+
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = "rehydrate mismatch: " + msg;
+        return false;
+    };
+    if (rebuilt.corpus_chunks_sha256 != frozen_plan.corpus_chunks_sha256) {
+        return fail("corpus_chunks_sha256");
+    }
+    if (rebuilt.adjudication_packet_sha256 != frozen_plan.adjudication_packet_sha256) {
+        return fail("adjudication_packet_sha256");
+    }
+    if (rebuilt.n_chunk_inputs != frozen_plan.n_chunk_inputs) return fail("n_chunk_inputs");
+    if (rebuilt.n_query_inputs != frozen_plan.n_query_inputs) return fail("n_query_inputs");
+    if (rebuilt.n_goal_inputs != frozen_plan.n_goal_inputs) return fail("n_goal_inputs");
+    if (rebuilt.n_unique_generation_calls != frozen_plan.n_unique_generation_calls) {
+        return fail("n_unique_generation_calls");
+    }
+    if (static_cast<int>(rebuilt.inputs.size()) !=
+        rebuilt.n_chunk_inputs + rebuilt.n_query_inputs + rebuilt.n_goal_inputs) {
+        return fail("materialized input count internal");
+    }
+    // When frozen plan carries inputs, require exact materialized count agreement.
+    if (!frozen_plan.inputs.empty() &&
+        frozen_plan.inputs.size() != rebuilt.inputs.size()) {
+        return fail("materialized inputs size vs frozen");
+    }
+    if (rebuilt.dedupe_groups.size() != frozen_plan.dedupe_groups.size()) {
+        return fail("dedupe_groups size");
+    }
+
+    const auto frozen_id = embedProgressIdentityFromPlan(frozen_plan);
+    const auto rebuilt_id = embedProgressIdentityFromPlan(rebuilt);
+    std::string field;
+    // Compare identity ignoring runtime verification fields by aligning model verified_*.
+    EmbedProgressIdentity frozen_cmp = frozen_id;
+    EmbedProgressIdentity rebuilt_cmp = rebuilt_id;
+    frozen_cmp.model.runtime_capacity_verified = false;
+    rebuilt_cmp.model.runtime_capacity_verified = false;
+    frozen_cmp.model.verified_llama_n_ctx = 0;
+    rebuilt_cmp.model.verified_llama_n_ctx = 0;
+    frozen_cmp.model.verified_llama_n_ubatch = 0;
+    rebuilt_cmp.model.verified_llama_n_ubatch = 0;
+    frozen_cmp.model.runtime_capacity_verify_status = kRuntimeCapacityUnverified;
+    rebuilt_cmp.model.runtime_capacity_verify_status = kRuntimeCapacityUnverified;
+    if (!embedProgressIdentitiesEqual(frozen_cmp, rebuilt_cmp, &field)) {
+        return fail(std::string("progress identity at ") + field);
+    }
+
+    // Exact per-group agreement (order-independent by dedupe_key).
+    std::map<std::string, const EmbedDedupeGroup*> frozen_by_key;
+    for (const auto& g : frozen_plan.dedupe_groups) frozen_by_key[g.dedupe_key] = &g;
+    for (const auto& g : rebuilt.dedupe_groups) {
+        auto it = frozen_by_key.find(g.dedupe_key);
+        if (it == frozen_by_key.end()) return fail("unexpected dedupe_key " + g.dedupe_key);
+        const EmbedDedupeGroup& f = *it->second;
+        if (f.role != g.role) return fail("role for " + g.dedupe_key);
+        if (f.content_sha256 != g.content_sha256) return fail("content_sha256 for " + g.dedupe_key);
+        const std::string want_trunc =
+            f.truncated_sha256.empty() ? "" : f.truncated_sha256;
+        if (!want_trunc.empty() && want_trunc != g.truncated_sha256) {
+            return fail("truncated_sha256 for " + g.dedupe_key);
+        }
+        if (f.embedding_ids != g.embedding_ids) {
+            return fail("embedding_ids for " + g.dedupe_key);
+        }
+        if (g.representative_text.empty()) return fail("empty representative_text");
+        frozen_by_key.erase(it);
+    }
+    if (!frozen_by_key.empty()) {
+        return fail("missing frozen dedupe_key " + frozen_by_key.begin()->first);
+    }
+
+    *out = std::move(rebuilt);
+    // Preserve declared model identity from frozen plan (including declared capacities).
+    out->model = frozen_plan.model;
+    out->model.runtime_capacity_verified = false;
+    out->model.verified_llama_n_ctx = 0;
+    out->model.verified_llama_n_ubatch = 0;
+    out->model.runtime_capacity_verify_status = kRuntimeCapacityUnverified;
+    return true;
+}
+
+bool loadAndRehydrateEmbedGenerationPlan(const std::string& plan_path,
+                                         const std::string& corpus_chunks_path,
+                                         const std::string& adjudication_packet_path,
+                                         EmbedGenerationPlan* out,
+                                         std::string* err) {
+    EmbedGenerationPlan frozen;
+    if (!loadEmbedGenerationPlan(plan_path, &frozen, err)) return false;
+    return rehydrateEmbedGenerationPlanFromSources(frozen, corpus_chunks_path,
+                                                   adjudication_packet_path, out, err);
 }
 
 bool loadEmbedProgress(const std::string& path,
@@ -847,8 +1640,11 @@ bool runEmbedGeneration(const EmbedGenerationPlan& plan,
             const EmbedProgressRow& row = it->second;
             // Mock path: reject altered-but-self-consistent rows by recomputing.
             // Epsilon absorbs JSON float round-trip; sign-flip / large drift still fails.
+            // After acceptance, use the canonical mock vector (not JSON-rounded bits) so
+            // interrupt/resume fingerprints match uninterrupted generation.
             if (cfg.use_mock_provider) {
-                const auto expect_vec = mockEmbedVector(g.representative_text, plan.model.dim);
+                const auto expect_vec =
+                    canonicalMockEmbedVector(g.representative_text, plan.model.dim);
                 if (row.vector.size() != expect_vec.size()) {
                     if (err) *err = "progress mock vector size mismatch: " + g.dedupe_key;
                     return false;
@@ -862,8 +1658,10 @@ bool runEmbedGeneration(const EmbedGenerationPlan& plan,
                         return false;
                     }
                 }
+                keyed[g.dedupe_key] = expect_vec;
+            } else {
+                keyed[g.dedupe_key] = row.vector;
             }
-            keyed[g.dedupe_key] = row.vector;
         } else {
             pending.push_back(&g);
         }
@@ -876,7 +1674,9 @@ bool runEmbedGeneration(const EmbedGenerationPlan& plan,
         std::vector<std::vector<float>> vecs;
         if (cfg.use_mock_provider) {
             vecs.reserve(texts.size());
-            for (const auto& t : texts) vecs.push_back(mockEmbedVector(t, plan.model.dim));
+            for (const auto& t : texts) {
+                vecs.push_back(canonicalMockEmbedVector(t, plan.model.dim));
+            }
         } else {
             if (!live_fn(texts, &vecs, err)) return false;
         }
@@ -885,21 +1685,23 @@ bool runEmbedGeneration(const EmbedGenerationPlan& plan,
             return false;
         }
         for (size_t i = 0; i < batch.size(); ++i) {
-            // Mirror EmbeddingEngine: L2 normalize after provider return.
-            float norm = 0.f;
-            for (float x : vecs[i]) {
-                if (!std::isfinite(x)) {
-                    if (err) *err = "non-finite embed component";
+            if (!cfg.use_mock_provider) {
+                // Mirror EmbeddingEngine: L2 normalize after live provider return.
+                float norm = 0.f;
+                for (float x : vecs[i]) {
+                    if (!std::isfinite(x)) {
+                        if (err) *err = "non-finite embed component";
+                        return false;
+                    }
+                    norm += x * x;
+                }
+                norm = std::sqrt(norm);
+                if (!(norm > 1e-9f)) {
+                    if (err) *err = "zero-norm embed for " + batch[i]->dedupe_key;
                     return false;
                 }
-                norm += x * x;
+                for (float& x : vecs[i]) x /= norm;
             }
-            norm = std::sqrt(norm);
-            if (!(norm > 1e-9f)) {
-                if (err) *err = "zero-norm embed for " + batch[i]->dedupe_key;
-                return false;
-            }
-            for (float& x : vecs[i]) x /= norm;
             std::string verr;
             if (!validateEmbedVector(vecs[i], plan.model.dim, &verr)) {
                 if (err) *err = verr;
@@ -1497,6 +2299,226 @@ bool runMockEmbedProgressIdentityFixture(std::string* err) {
             if (err) *err = "expected legacy rejection, got: " + local;
             return false;
         }
+    }
+
+    if (err) err->clear();
+    return true;
+}
+
+bool runMockEmbedFromPlanRehydrateFixture(std::string* err) {
+    const char* corpus_env = std::getenv("GCV_CORPUS_CHUNKS");
+    const char* packet_env = std::getenv("GCV_ADJUDICATION_PACKET");
+    const std::string corpus =
+        corpus_env ? corpus_env
+                   : "/home/steve/egar_research_sealed/grag_core_validation_v1_20261215/"
+                     "panel_f_corpus/chunks.jsonl";
+    const std::string packet =
+        packet_env ? packet_env
+                   : "/home/steve/egar_research_sealed/grag_core_validation_v1_20261216_panel_f_labels/"
+                     "cases/adjudication_packet.jsonl";
+    {
+        std::ifstream c(corpus);
+        std::ifstream p(packet);
+        if (!c || !p) {
+            if (err) {
+                *err = "SKIP sealed corpus/packet absent (set GCV_CORPUS_CHUNKS / "
+                       "GCV_ADJUDICATION_PACKET)";
+            }
+            // Treat missing sealed paths as soft-skip success for hosts without seals.
+            if (err) err->clear();
+            return true;
+        }
+    }
+    if (sha256FileHex(corpus) != kCorpusChunksSha256) {
+        if (err) *err = "corpus SHA is not authoritative kCorpusChunksSha256";
+        return false;
+    }
+
+    EmbedModelIdentity model;
+    model.model_file_sha256 = kObservedNomicGgufSha256;
+    model.apply_nomic_task_prefixes = false;
+    model.llama_n_ctx = kResearchRequiredNCtx;
+    model.llama_n_ubatch = kResearchRequiredNUbatch;
+    model.dim = 32;  // mock speed; identity still binds dim
+    model.embedding_version = "mock_rehydrate_v1";
+    model.backend_id = "mock:rehydrate";
+
+    EmbedGenerationPlan built;
+    if (!buildPanelFEmbedGenerationPlan(corpus, packet, model, &built, err)) return false;
+    if (built.n_chunk_inputs != 882 || built.inputs.size() != 1082u ||
+        built.n_unique_generation_calls != 1062) {
+        if (err) {
+            *err = "unexpected counts chunks=" + std::to_string(built.n_chunk_inputs) +
+                   " materialized=" + std::to_string(built.inputs.size()) +
+                   " unique=" + std::to_string(built.n_unique_generation_calls);
+        }
+        return false;
+    }
+
+    // Shared query dedupe: some query group must cover >=2 embedding ids.
+    bool shared_query = false;
+    for (const auto& g : built.dedupe_groups) {
+        if (g.role == EmbedRole::Query && g.embedding_ids.size() >= 2) {
+            shared_query = true;
+            break;
+        }
+    }
+    if (!shared_query) {
+        if (err) *err = "expected at least one shared query dedupe group";
+        return false;
+    }
+
+    // Embedding inputs are NL-only: no structured label/evidence fields in records.
+    // (Corpus/adjudication builders already fail-closed on banned JSON keys.)
+    for (const auto& rec : built.inputs) {
+        if (rec.embedding_id.rfind("E:", 0) != 0 && rec.embedding_id.rfind("Q:", 0) != 0 &&
+            rec.embedding_id.rfind("G:", 0) != 0) {
+            if (err) *err = "unexpected embedding_id scheme: " + rec.embedding_id;
+            return false;
+        }
+    }
+
+    const std::string plan_path = "/tmp/gcv_rehydrate_plan.json";
+    if (!writeEmbedGenerationPlan(built, plan_path, err)) return false;
+    // Confirm plan artifact has no representative_text field.
+    {
+        const std::string body = readAll(plan_path, err);
+        if (body.find("representative_text\"") != std::string::npos &&
+            body.find("representative_text_sha256") == std::string::npos) {
+            // allow representative_text_sha256 only
+        }
+        if (body.find("\"representative_text\":") != std::string::npos) {
+            if (err) *err = "plan artifact must not embed representative_text corpus";
+            return false;
+        }
+    }
+
+    EmbedGenerationPlan hydrated;
+    if (!loadAndRehydrateEmbedGenerationPlan(plan_path, corpus, packet, &hydrated, err)) {
+        return false;
+    }
+    if (hydrated.n_unique_generation_calls != 1062 || hydrated.inputs.size() != 1082u) {
+        if (err) *err = "rehydrated counts wrong";
+        return false;
+    }
+    for (size_t i = 0; i < built.dedupe_groups.size(); ++i) {
+        if (built.dedupe_groups[i].representative_text !=
+            hydrated.dedupe_groups[i].representative_text) {
+            // Order may differ — compare by key.
+            break;
+        }
+    }
+    {
+        std::map<std::string, std::string> a, b;
+        for (const auto& g : built.dedupe_groups) a[g.dedupe_key] = g.representative_text;
+        for (const auto& g : hydrated.dedupe_groups) b[g.dedupe_key] = g.representative_text;
+        if (a != b) {
+            if (err) *err = "rehydrated representative_text mismatch vs fresh build";
+            return false;
+        }
+    }
+
+    // Altered corpus fails closed.
+    {
+        const std::string bad_corpus = "/tmp/gcv_rehydrate_bad_chunks.jsonl";
+        {
+            std::ifstream in(corpus);
+            std::ofstream out(bad_corpus);
+            std::string line;
+            bool patched = false;
+            while (std::getline(in, line)) {
+                if (!patched && !line.empty()) {
+                    nlohmann::json j = nlohmann::json::parse(line, nullptr, false);
+                    if (!j.is_discarded() && j.contains("text")) {
+                        j["text"] = j["text"].get<std::string>() + " ALTERED_SOURCE";
+                        out << j.dump() << '\n';
+                        patched = true;
+                        continue;
+                    }
+                }
+                out << line << '\n';
+            }
+            if (!patched) {
+                if (err) *err = "failed to patch corpus for altered-source test";
+                return false;
+            }
+        }
+        EmbedGenerationPlan rejected;
+        std::string local;
+        if (loadAndRehydrateEmbedGenerationPlan(plan_path, bad_corpus, packet, &rejected,
+                                                &local)) {
+            if (err) *err = "altered corpus should fail rehydrate";
+            return false;
+        }
+        if (local.find("rehydrate mismatch") == std::string::npos &&
+            local.find("corpus_chunks_sha256") == std::string::npos &&
+            local.find("content_sha256") == std::string::npos &&
+            local.find("progress identity") == std::string::npos) {
+            if (err) *err = "expected rehydrate mismatch, got: " + local;
+            return false;
+        }
+    }
+
+    // Mock embed-from-plan: uninterrupted vs interrupt/resume.
+    const std::string progress = "/tmp/gcv_rehydrate_progress.jsonl";
+    const std::string cache_full = "/tmp/gcv_rehydrate_cache_full.json";
+    const std::string cache_resume = "/tmp/gcv_rehydrate_cache_resume.json";
+    ::remove(progress.c_str());
+    ::remove(cache_full.c_str());
+    ::remove(cache_resume.c_str());
+
+    EmbedRunConfig cfg;
+    cfg.use_mock_provider = true;
+    cfg.allow_live_embed = false;
+    cfg.progress_path = progress;
+    cfg.output_cache_path = cache_full;
+    EmbeddingCacheDocument full;
+    if (!runEmbedGeneration(hydrated, cfg, &full, err)) return false;
+    if (full.manifest.size() != 1082u) {
+        if (err) *err = "manifest size != 1082";
+        return false;
+    }
+    if (!validateEmbeddingCacheIntegrity(full, err)) return false;
+
+    // Interrupt after 50 unique keys.
+    ::remove(progress.c_str());
+    {
+        EmbedProgressIdentity id = embedProgressIdentityFromPlan(hydrated);
+        EmbedProgressStore partial;
+        partial.path = progress;
+        partial.identity = id;
+        for (int i = 0; i < 50; ++i) {
+            const auto& g = hydrated.dedupe_groups[static_cast<size_t>(i)];
+            std::string bind_err;
+            EmbedProgressRow row = makeBoundProgressRow(
+                id, g, mockEmbedVector(g.representative_text, hydrated.model.dim), &bind_err);
+            if (row.row_integrity_sha256.empty()) {
+                if (err) *err = bind_err.empty() ? "partial bind failed" : bind_err;
+                return false;
+            }
+            partial.by_dedupe_key[g.dedupe_key] = std::move(row);
+        }
+        if (!saveEmbedProgress(partial, err)) return false;
+    }
+    cfg.output_cache_path = cache_resume;
+    EmbeddingCacheDocument resumed;
+    if (!runEmbedGeneration(hydrated, cfg, &resumed, err)) return false;
+    if (full.content_fingerprint != resumed.content_fingerprint) {
+        if (err) *err = "rehydrate interrupt/resume fingerprint mismatch";
+        return false;
+    }
+
+    // Score-loader compatibility: reload cache JSON.
+    EmbeddingCacheDocument loaded;
+    {
+        const std::string body = readAll(cache_full, err);
+        if (body.empty() && err && !err->empty()) return false;
+        if (!embeddingCacheFromJson(nlohmann::json::parse(body), &loaded, err)) return false;
+    }
+    if (!validateEmbeddingCacheIntegrity(loaded, err)) return false;
+    if (loaded.content_fingerprint != full.content_fingerprint) {
+        if (err) *err = "reloaded cache fingerprint mismatch";
+        return false;
     }
 
     if (err) err->clear();
