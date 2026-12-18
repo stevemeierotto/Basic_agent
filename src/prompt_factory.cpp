@@ -4,6 +4,7 @@
 #include "../include/predecessor_lineage.h"
 #include "../include/goal_text_utils.h"
 #include "../include/chat_prompt_config.h"
+#include "../include/utf8_text.h"
 #include "../include/logger.h"
 #include "file_handler.h"
 #include <algorithm>
@@ -540,9 +541,9 @@ std::string PromptFactory::fitRagContextToBudget(const std::string& ragContext, 
         return ragContext;
     }
     if (maxChars <= 32) {
-        return ragContext.substr(0, maxChars);
+        return Thoth::Utf8::truncatePrefix(ragContext, maxChars);
     }
-    return ragContext.substr(0, maxChars - 24) + "\n...(RAG truncated)...";
+    return Thoth::Utf8::truncatePrefix(ragContext, maxChars - 24) + "\n...(RAG truncated)...";
 }
 
 std::string PromptFactory::buildChatPrompt(const std::string& user_input,

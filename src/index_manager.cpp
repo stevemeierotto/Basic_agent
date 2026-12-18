@@ -9,6 +9,7 @@
 #include "../include/alp_uuid.h"
 #include "../include/attachment_send_policy.h"
 #include "../include/revision_storage.h"
+#include "../include/utf8_text.h"
 #include <iostream>
 #include <algorithm>
 #include <cctype>
@@ -356,16 +357,8 @@ void IndexManager::indexProjectAsync(const std::string& rootPath) {
 }
 
 std::string sanitize_utf8(const std::string& input) {
-    std::string output;
-    output.reserve(input.size());
-    for (unsigned char c : input) {
-        if (c < 0x80) {
-            output.push_back(c);  // ASCII
-        } else {
-            output.push_back(' ');
-        }
-    }
-    return output;
+    // Downstream nlohmann::json::dump() throws on malformed UTF-8.
+    return Thoth::Utf8::replaceMalformedBytesPreservingLength(input);
 }
 
 static std::uint64_t computeFileFingerprint(const std::string& filePath) {
@@ -1024,7 +1017,8 @@ void IndexManager::indexFile(const std::string& filePath) {
                 chunkRef.fileName = normalizedPath;
 
                 if (chunkRef.code.empty()
-                    || std::all_of(chunkRef.code.begin(), chunkRef.code.end(), ::isspace)) {
+                    || std::all_of(chunkRef.code.begin(), chunkRef.code.end(),
+                                   [](unsigned char c) { return std::isspace(c) != 0; })) {
                     ++diag.chunks_skipped_empty;
                     continue;
                 }
@@ -1033,7 +1027,7 @@ void IndexManager::indexFile(const std::string& filePath) {
 
                 const size_t nonspace_count = std::count_if(
                     chunkRef.code.begin(), chunkRef.code.end(),
-                    [](char c) { return !std::isspace(c); });
+                    [](unsigned char c) { return std::isspace(c) == 0; });
                 if (nonspace_count < 10) {
                     ++diag.chunks_skipped_short;
                     continue;

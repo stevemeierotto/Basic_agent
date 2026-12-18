@@ -1,4 +1,5 @@
 #include "../include/chunkers/chunker.h"
+#include "../include/utf8_text.h"
 #include <iostream>   // if you log warnings
 #include <regex>      // if functions use regex
 #include <sstream>    // if you split content by lines
@@ -182,6 +183,11 @@ std::vector<CodeChunk> chunkBySize(
             }
             if (sentencePos < totalSize && sentencePos < pos + MAX_CHUNK_SIZE) {
                 chunkEnd = sentencePos + 1; 
+            } else if (chunkEnd < totalSize) {
+                const size_t safeEnd = Thoth::Utf8::floorBoundary(content, chunkEnd);
+                if (safeEnd > pos) {
+                    chunkEnd = safeEnd;
+                }
             }
 
             CodeChunk chunk;
@@ -196,7 +202,7 @@ std::vector<CodeChunk> chunkBySize(
 
             // Skip chunks with too few word characters to avoid zero-norm embeddings
             size_t word_chars = std::count_if(chunk.code.begin(), chunk.code.end(),
-                                              [](char c){ return std::isalnum(c); });
+                                              [](unsigned char c){ return std::isalnum(c) != 0; });
             if (word_chars < 20) { // increased threshold for better embedding quality
                 std::cerr << "[WARN] Skipping low-content chunk at pos=" << pos
                           << " for file: " << filePath << "\n";
@@ -207,8 +213,10 @@ std::vector<CodeChunk> chunkBySize(
             if (chunkEnd >= totalSize) break; // reached end
 
             // advance with overlap
+            const size_t previousPos = pos;
             if (chunkEnd < OVERLAP) pos = 0;
-            else pos = chunkEnd - OVERLAP;
+            else pos = Thoth::Utf8::floorBoundary(content, chunkEnd - OVERLAP);
+            if (pos <= previousPos) pos = chunkEnd;
         }
 
         if (result.empty()) {

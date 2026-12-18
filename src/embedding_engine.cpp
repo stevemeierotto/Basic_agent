@@ -2,6 +2,7 @@
 #include "../include/config.h"
 #include "../include/inference_client.h"
 #include "../include/inference_endpoint.h"
+#include "../include/utf8_text.h"
 #include <iostream>
 #include <cmath>
 #include <numeric>
@@ -157,7 +158,7 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
         std::vector<std::string> microBatch;
         for (size_t j = i; j < end; ++j) {
             if (texts[j].size() > MAX_CHAR_LIMIT) {
-                microBatch.push_back(texts[j].substr(0, MAX_CHAR_LIMIT));
+                microBatch.push_back(Thoth::Utf8::truncatePrefix(texts[j], MAX_CHAR_LIMIT));
             } else {
                 microBatch.push_back(texts[j]);
             }
@@ -264,7 +265,7 @@ std::vector<float> EmbeddingEngine::embedExternal(const std::string& text) {
     std::string safeText = text;
     if (safeText.size() > MAX_CHAR_LIMIT) {
         std::cerr << "[WARN] Truncating large single-item chunk for embedding (" << safeText.size() << " chars)\n";
-        safeText = safeText.substr(0, MAX_CHAR_LIMIT);
+        safeText = Thoth::Utf8::truncatePrefix(safeText, MAX_CHAR_LIMIT);
     }
 
     Thoth::InferenceEmbedRequest request;
