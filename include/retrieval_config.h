@@ -9,9 +9,20 @@
 #pragma once
 
 enum class RetrievalMode {
-    RAG,   // Standard cosine similarity only
-    GRAG,  // Goal-Relative Adaptive Graph (Full)
-    AUTO   // Dynamic switch based on goal presence
+    RAG,   // Dense query-cosine ranking (no hybrid rescoring)
+    GRAG,  // Goal-Relative Adaptive Graph (Full) — explicit opt-in
+    AUTO   // Resolve like RAG unless an explicit step payload selects GRAG / requirement
+};
+
+/**
+ * Per-call ranking kind. Explicit step payload maps here and overrides pipeline
+ * RetrievalMode; Unspecified falls through to config then dense default.
+ */
+enum class RetrievalRankingKind {
+    Unspecified = 0,
+    DenseQuery,
+    RequirementDirected,
+    GoalDirected
 };
 
 enum class GragRoutingMode {

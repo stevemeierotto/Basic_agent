@@ -1570,7 +1570,8 @@ StepResult WorkflowEngine::executeRetrieval(const PlanStep& step,
         auto chunks = ragPipeline_->retrieveRelevant(
             query, {}, topK, "", planId, step.step_id,
             context.goal_embedding, context.current_embedding, context.trajectory_embedding,
-            &diagnostics, &retrievalScope, nullptr, effective.suppress_directional);
+            &diagnostics, &retrievalScope, nullptr, effective.suppress_directional,
+            effective.ranking_kind);
         
         nlohmann::json chunksJson = nlohmann::json::array();
         for (const auto& chunk : chunks) {

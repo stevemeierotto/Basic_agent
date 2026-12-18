@@ -12,6 +12,8 @@ namespace Thoth::MemoryConsolidation {
 
 constexpr int kWarmMemoryEmbeddingVersion = 1;
 constexpr int kSummaryVersion = 1;
+// Most-recent warm rows scanned by embedding search before cosine ranking.
+constexpr int kWarmMemorySearchWindow = 100;
 
 } // namespace Thoth::MemoryConsolidation
 

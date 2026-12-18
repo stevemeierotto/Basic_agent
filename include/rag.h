@@ -22,6 +22,7 @@
 #include "controller_event.h"
 #include "grag_diagnostics.h"
 #include "agent_context_retrieval.h"
+#include "retrieval_config.h"
 
 class Memory;
 
@@ -49,7 +50,8 @@ public:
                                             GragDiagnostics* outDiagnostics = nullptr,
                                             const Thoth::RetrievalScope* retrievalScope = nullptr,
                                             Thoth::RetrievalTrace* outTrace = nullptr,
-                                            bool suppress_directional_embeddings = false);
+                                            bool suppress_directional_embeddings = false,
+                                            RetrievalRankingKind ranking_kind = RetrievalRankingKind::Unspecified);
 
     // Simple textual query
     std::string query(const std::string& queryStr);

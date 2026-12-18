@@ -4,7 +4,7 @@ Rules:
 - Minimum 2 steps. First step RETRIEVAL with empty depends_on; further RETRIEVAL and LLM steps allowed with depends_on on each LLM step.
 - Every RETRIEVAL needs a nonempty query. Optional top_k defaults to 5 when omitted; the example uses 5.
 - LLM steps are reasoning-capable (they may analyze, compare, or synthesize prior results). Do not prescribe a fixed reasoning method.
-- Optional RETRIEVAL payload.retrieval_mode: goal_directed (default) or requirement_directed. Use requirement_directed only when the step targets a stated information need with query-focused ranking; do not mark every follow-up this way.
+- Optional RETRIEVAL payload.retrieval_mode: dense_query (default; query-cosine only), goal_directed (explicit GRAG), or requirement_directed (query-focused hybrid). Use goal_directed only when directional GRAG ranking is required; use requirement_directed only for a stated information need with query-focused hybrid ranking; do not mark every follow-up this way.
 - Optional RETRIEVAL payload.query_from_depends_on:true resolves the runtime query from the response text of an explicitly listed successful LLM dependency (fallback remains payload.query). When used, depends_on must include that LLM step. An LLM step may be planned solely to formulate a concise information requirement for such a RETRIEVAL.
 - depends_on is the wait set for scheduling; LLM prompts include successful steps that have already finished.
 - Do not emit TOOL steps.

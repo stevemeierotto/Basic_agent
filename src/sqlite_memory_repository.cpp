@@ -1999,7 +1999,9 @@ std::vector<SQLiteMemoryRepository::WarmMemoryRecord> SQLiteMemoryRepository::se
         return {};
     }
 
-    auto rows = sessionId.empty() ? getAllRecentWarmMemory(100) : getRecentWarmMemory(sessionId, 100);
+    constexpr int kWindow = Thoth::MemoryConsolidation::kWarmMemorySearchWindow;
+    auto rows = sessionId.empty() ? getAllRecentWarmMemory(kWindow)
+                                  : getRecentWarmMemory(sessionId, kWindow);
     std::vector<std::pair<WarmMemoryRecord, float>> ranked;
     ranked.reserve(rows.size());
     for (auto& row : rows) {

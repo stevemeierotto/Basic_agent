@@ -1,8 +1,8 @@
 /*
  * Copyright (c) 2026 Steve Meierotto
  *
- * Thoth — RETRIEVAL payload helpers for goal- vs requirement-directed modes
- * and optional query resolution from explicitly listed LLM dependencies.
+ * Thoth — RETRIEVAL payload helpers for dense / goal- / requirement-directed
+ * modes and optional query resolution from explicitly listed LLM dependencies.
  *
  * Licensed under the MIT License (see LICENSE in the project root)
  */
@@ -10,6 +10,7 @@
 
 #include "json.hpp"
 #include "plan.h"
+#include "retrieval_config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -21,6 +22,7 @@
 namespace Thoth {
 namespace RetrievalStepQuery {
 
+inline constexpr const char* kModeDenseQuery = "dense_query";
 inline constexpr const char* kModeGoalDirected = "goal_directed";
 inline constexpr const char* kModeRequirementDirected = "requirement_directed";
 
@@ -29,6 +31,9 @@ inline constexpr const char* kProvenanceDependsOn = "depends_on";
 inline constexpr const char* kProvenanceDependsOnFallback = "depends_on_fallback_payload";
 
 enum class RetrievalMode {
+    /** Payload omitted retrieval_mode — resolve via pipeline config, then dense. */
+    Unspecified,
+    DenseQuery,
     GoalDirected,
     RequirementDirected
 };
@@ -42,12 +47,18 @@ struct PriorStepView {
 
 struct EffectiveQuery {
     std::string query;
-    RetrievalMode mode = RetrievalMode::GoalDirected;
-    std::string mode_string = kModeGoalDirected;
+    RetrievalMode mode = RetrievalMode::Unspecified;
+    /** Empty when mode is Unspecified (missing payload field). */
+    std::string mode_string;
     bool query_from_depends_on = false;
     std::string provenance = kProvenancePayload;
     std::string source_dependency;  // LLM step_id when provenance is depends_on
     bool suppress_directional = false;
+    /**
+     * Unspecified when payload omits retrieval_mode (config then dense).
+     * Explicit dense_query / goal_directed / requirement_directed override config.
+     */
+    RetrievalRankingKind ranking_kind = RetrievalRankingKind::Unspecified;
 };
 
 inline std::string trimCopy(std::string s) {
@@ -77,12 +88,32 @@ inline bool blocksRetrievalPrefetch(const PlanStep& step) {
     return step.type == StepType::RETRIEVAL && payloadQueryFromDependsOn(step.payload);
 }
 
+inline RetrievalRankingKind rankingKindFromMode(RetrievalMode mode) {
+    switch (mode) {
+        case RetrievalMode::GoalDirected:
+            return RetrievalRankingKind::GoalDirected;
+        case RetrievalMode::RequirementDirected:
+            return RetrievalRankingKind::RequirementDirected;
+        case RetrievalMode::DenseQuery:
+            return RetrievalRankingKind::DenseQuery;
+        case RetrievalMode::Unspecified:
+        default:
+            return RetrievalRankingKind::Unspecified;
+    }
+}
+
+/**
+ * Parse retrieval_mode from payload.
+ * Missing or empty field → Unspecified (config then dense; not the same as
+ * explicit dense_query).
+ * Unknown strings fail validation (plan time) / runtime → Unspecified.
+ */
 inline bool parseRetrievalMode(const nlohmann::json& payload,
                                RetrievalMode& mode_out,
                                std::string& mode_string_out,
                                std::string& error_out) {
-    mode_out = RetrievalMode::GoalDirected;
-    mode_string_out = kModeGoalDirected;
+    mode_out = RetrievalMode::Unspecified;
+    mode_string_out.clear();
     error_out.clear();
     if (!payload.is_object() || !payload.contains("retrieval_mode")) {
         return true;
@@ -92,7 +123,18 @@ inline bool parseRetrievalMode(const nlohmann::json& payload,
         return false;
     }
     const std::string raw = trimCopy(payload["retrieval_mode"].get<std::string>());
-    if (raw.empty() || raw == kModeGoalDirected) {
+    if (raw.empty()) {
+        // Empty string ≡ omitted for resolution purposes.
+        mode_out = RetrievalMode::Unspecified;
+        mode_string_out.clear();
+        return true;
+    }
+    if (raw == kModeDenseQuery) {
+        mode_out = RetrievalMode::DenseQuery;
+        mode_string_out = kModeDenseQuery;
+        return true;
+    }
+    if (raw == kModeGoalDirected) {
         mode_out = RetrievalMode::GoalDirected;
         mode_string_out = kModeGoalDirected;
         return true;
@@ -144,11 +186,15 @@ inline EffectiveQuery resolveEffectiveQuery(
 
     std::string mode_err;
     if (!parseRetrievalMode(step.payload, out.mode, out.mode_string, mode_err)) {
-        // Runtime: treat unknown mode as goal_directed; validator rejects at plan time.
-        out.mode = RetrievalMode::GoalDirected;
-        out.mode_string = kModeGoalDirected;
+        // Runtime: unknown mode → Unspecified (config then dense; validator rejects
+        // at plan time).
+        out.mode = RetrievalMode::Unspecified;
+        out.mode_string.clear();
     }
-    out.suppress_directional = (out.mode == RetrievalMode::RequirementDirected);
+    // Only explicit modes force suppress here; Unspecified defers to resolved kind.
+    out.suppress_directional = (out.mode == RetrievalMode::RequirementDirected
+                                || out.mode == RetrievalMode::DenseQuery);
+    out.ranking_kind = rankingKindFromMode(out.mode);
     out.provenance = kProvenancePayload;
 
     if (!out.query_from_depends_on || step.depends_on.empty()) {
@@ -217,7 +263,7 @@ inline bool validateRetrievalPayloadFields(const Plan& plan, std::string& reason
             continue;
         }
 
-        RetrievalMode mode = RetrievalMode::GoalDirected;
+        RetrievalMode mode = RetrievalMode::Unspecified;
         std::string mode_string;
         std::string mode_err;
         if (!parseRetrievalMode(step.payload, mode, mode_string, mode_err)) {
