@@ -11,7 +11,9 @@
 #include "../include/config.h"
 #include "../include/embedding_engine.h"
 #include "../include/executive_controller.h"
+#include "../include/generation_call.h"
 #include "../include/index_manager.h"
+#include "../include/inference_client.h"
 #include "../include/llm_interface.h"
 #include "../include/llm_interface.h"
 #include "../include/llm_planner.h"
@@ -29,6 +31,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <mutex>
+#include <optional>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -59,6 +63,157 @@ void clearRobustnessEnv() {
     unsetenv("THOTH_MOCK_STEP_TIMEOUT");
     unsetenv("THOTH_TEST_SUITE_DEV");
     RobustnessMockResponses::reset();
+}
+
+constexpr const char* kUnscriptedInferenceError =
+    "robustness harness: unscripted inference request refused (fail-closed)";
+
+struct InferenceAudit {
+    std::mutex mutex;
+    std::vector<std::string> scripted_call_types;
+    std::vector<std::string> unscripted_requests;
+};
+
+InferenceAudit& inferenceAudit() {
+    static InferenceAudit audit;
+    return audit;
+}
+
+std::string currentCallType() {
+    const std::string type = GenerationCallScope::current().call_type;
+    return type.empty() ? "unscoped" : type;
+}
+
+void recordUnscriptedRequest(const std::string& kind) {
+    auto& audit = inferenceAudit();
+    std::lock_guard<std::mutex> lock(audit.mutex);
+    audit.unscripted_requests.push_back(kind + ":" + currentCallType());
+}
+
+// Reached only when RobustnessMockResponses has nothing queued for the call.
+class FailClosedInferenceClient : public InferenceClient {
+public:
+    InferenceGenerateResult generate(const InferenceGenerateRequest&) override {
+        return refuse("generate");
+    }
+    InferenceGenerateResult generateChat(const InferenceChatRequest&) override {
+        return refuse("chat");
+    }
+    InferenceEmbedResult embed(const InferenceEmbedRequest&) override {
+        recordUnscriptedRequest("embed");
+        InferenceEmbedResult result;
+        result.error = kUnscriptedInferenceError;
+        return result;
+    }
+    // Reports a model so an unscripted generation reaches generate() and is recorded.
+    InferenceHealthResult health() override {
+        InferenceHealthResult result;
+        result.reachable = true;
+        result.available_models = {"robustness-fail-closed"};
+        return result;
+    }
+    std::string backendName() const override { return "robustness_fail_closed"; }
+
+private:
+    static InferenceGenerateResult refuse(const char* kind) {
+        recordUnscriptedRequest(kind);
+        InferenceGenerateResult result;
+        result.error = kUnscriptedInferenceError;
+        return result;
+    }
+};
+
+void installFailClosedInference(LLMInterface& llm) {
+    llm.setInferenceClientForTests(std::make_unique<FailClosedInferenceClient>());
+}
+
+void beginInferenceAudit() {
+    {
+        auto& audit = inferenceAudit();
+        std::lock_guard<std::mutex> lock(audit.mutex);
+        audit.scripted_call_types.clear();
+        audit.unscripted_requests.clear();
+    }
+    RobustnessMockResponses::setAfterPopHook([]() {
+        auto& audit = inferenceAudit();
+        const std::string type = currentCallType();
+        std::lock_guard<std::mutex> lock(audit.mutex);
+        audit.scripted_call_types.push_back(type);
+    });
+}
+
+// Unparseable on purpose: Stage 2 and Stage 3.1 record a failed attempt, so
+// no assessment continuation can change terminal state or planner calls.
+std::vector<std::string> scriptExperienceCalls(int trajectories) {
+    std::vector<std::string> expected;
+    for (int i = 0; i < trajectories; ++i) {
+        RobustnessMockResponses::push("robustness-scripted experience_eval: not evaluated");
+        RobustnessMockResponses::push("robustness-scripted experience_skeleton: not extracted");
+        expected.push_back("experience_eval");
+        expected.push_back("experience_skeleton");
+    }
+    return expected;
+}
+
+// Trajectories reaching a FAILED/COMPLETED disposition (one Stage 2 + one
+// Stage 3.1 call each). Reflection successors get their own trajectory.
+int experienceTrajectoriesFor(const std::string& caseId) {
+    if (caseId == "C5-06") return 2;
+    if (caseId == "C5-01" || caseId == "C5-07" || caseId == "C5-09" || caseId == "C5-10") {
+        return 1;
+    }
+    return 0;
+}
+
+std::string joinCalls(const std::vector<std::string>& calls) {
+    if (calls.empty()) return "none";
+    std::string joined;
+    for (const auto& call : calls) {
+        if (!joined.empty()) joined += ",";
+        joined += call;
+    }
+    return joined;
+}
+
+void applyInferenceAudit(RobustnessCaseOutcome& out,
+                         const std::optional<std::vector<std::string>>& expectedScripted) {
+    RobustnessMockResponses::clearAfterPopHook();
+    std::vector<std::string> scripted;
+    std::vector<std::string> unscripted;
+    {
+        auto& audit = inferenceAudit();
+        std::lock_guard<std::mutex> lock(audit.mutex);
+        scripted = audit.scripted_call_types;
+        unscripted = audit.unscripted_requests;
+    }
+    const std::size_t remaining = RobustnessMockResponses::size();
+
+    std::string violation;
+    if (!unscripted.empty()) {
+        violation = "unscripted inference request(s) refused: " + joinCalls(unscripted);
+    } else if (expectedScripted && scripted != *expectedScripted) {
+        violation = "scripted responses consumed by " + joinCalls(scripted) + ", expected " +
+                    joinCalls(*expectedScripted);
+    } else if (remaining > 0) {
+        violation = std::to_string(remaining) + " scripted response(s) not consumed";
+    }
+
+    out.details["inference_audit"] = {
+        {"scripted_consumed", scripted},
+        {"scripted_expected",
+         expectedScripted ? nlohmann::json(*expectedScripted) : nlohmann::json(nullptr)},
+        {"scripted_remaining", remaining},
+        {"unscripted_requests", unscripted},
+    };
+    if (violation.empty()) {
+        return;
+    }
+    if (out.pass) {
+        out.failure_reason =
+            unscripted.empty() ? "SCRIPTED_INFERENCE_MISMATCH" : "UNSCRIPTED_INFERENCE";
+    }
+    out.pass = false;
+    out.pass_reason += "; " + violation;
 }
 
 bool planHasRetrievalBeforeLlm(const Plan& plan) {
@@ -144,6 +299,7 @@ ExecHarnessResult runExecutiveCase(
     auto planner = makePlanner();
     auto registry = std::make_shared<ToolRegistry>();
     LLMInterface llm(LLMBackend::Ollama, &cfg);
+    installFailClosedInference(llm);
     ExecutiveController controller(planner, registry, rag, memory);
     controller.set_config(&cfg);
     controller.set_llm_interface(&llm);
@@ -326,6 +482,7 @@ RobustnessCaseOutcome runPlanningInvalidJsonFallback(const RobustnessCaseSpec& s
     PromptFactory::ensureDefaultTemplatesExist();
     auto promptFactory = std::make_shared<PromptFactory>(*memory, *rag);
     LLMInterface llm(LLMBackend::Ollama, &cfg);
+    installFailClosedInference(llm);
     LLMPlanner planner(memory, rag, promptFactory, &llm);
 
     RobustnessMockResponses::pushAll({
@@ -370,6 +527,7 @@ RobustnessCaseOutcome runPlanningInvalidOrderFallback(const RobustnessCaseSpec& 
     PromptFactory::ensureDefaultTemplatesExist();
     auto promptFactory = std::make_shared<PromptFactory>(*memory, *rag);
     LLMInterface llm(LLMBackend::Ollama, &cfg);
+    installFailClosedInference(llm);
     LLMPlanner planner(memory, rag, promptFactory, &llm);
 
     RobustnessMockResponses::push(wrongOrder);
@@ -409,6 +567,7 @@ RobustnessCaseOutcome runPlanningDependsOnRepair(const RobustnessCaseSpec& spec)
     PromptFactory::ensureDefaultTemplatesExist();
     auto promptFactory = std::make_shared<PromptFactory>(*memory, *rag);
     LLMInterface llm(LLMBackend::Ollama, &cfg);
+    installFailClosedInference(llm);
     LLMPlanner planner(memory, rag, promptFactory, &llm);
 
     RobustnessMockResponses::push(missingDeps);
@@ -452,11 +611,8 @@ std::vector<RobustnessCaseSpec> getRobustnessCases() {
     };
 }
 
-RobustnessCaseOutcome runRobustnessCase(const RobustnessCaseSpec& spec,
-                                        const BenchmarkAttribution& attribution) {
-    clearRobustnessEnv();
-    setenv("THOTH_MOCK_LLM", "true", 1);
-
+static RobustnessCaseOutcome runRobustnessScenario(const RobustnessCaseSpec& spec,
+                                                   const BenchmarkAttribution& attribution) {
     if (spec.id == "C5-03") {
         return runPlanningInvalidJsonFallback(spec);
     }
@@ -514,6 +670,7 @@ RobustnessCaseOutcome runRobustnessCase(const RobustnessCaseSpec& spec,
         auto metrics = std::make_shared<StepMetricsRepository>("");
         Thoth::WorkflowEngine workflow(registry, rag, memory, metrics);
         LLMInterface llm(LLMBackend::Ollama, &cfg);
+        installFailClosedInference(llm);
         workflow.setLLMInterface(&llm);
 
         PlanStep retrievalStep;
@@ -696,6 +853,7 @@ RobustnessCaseOutcome runRobustnessCase(const RobustnessCaseSpec& spec,
         auto planner = std::make_shared<SlowThenFastPlanner>();
         auto registry = std::make_shared<ToolRegistry>();
         LLMInterface llm(LLMBackend::Ollama, &cfg);
+        installFailClosedInference(llm);
         ExecutiveController controller(planner, registry, rag, memory);
         controller.set_config(&cfg);
         controller.set_llm_interface(&llm);
@@ -749,6 +907,7 @@ RobustnessCaseOutcome runRobustnessCase(const RobustnessCaseSpec& spec,
             auto planner = std::make_shared<HarnessMockPlanner>(planSpec);
             auto registry = std::make_shared<ToolRegistry>();
             LLMInterface llm(LLMBackend::Ollama, &cfg);
+            installFailClosedInference(llm);
             {
                 ExecutiveController controller(planner, registry, rag, memory);
                 controller.set_config(&cfg);
@@ -781,6 +940,26 @@ RobustnessCaseOutcome runRobustnessCase(const RobustnessCaseSpec& spec,
     out.pass = false;
     out.pass_reason = "unknown case id";
     out.terminal_state = "UNKNOWN";
+    return out;
+}
+
+RobustnessCaseOutcome runRobustnessCase(const RobustnessCaseSpec& spec,
+                                        const BenchmarkAttribution& attribution) {
+    clearRobustnessEnv();
+    setenv("THOTH_MOCK_LLM", "true", 1);
+    beginInferenceAudit();
+
+    // Planner cases (C5-03..05) script their own planner responses; only
+    // drain and fail-closed are audited for them.
+    const bool plannerScripted = spec.id == "C5-03" || spec.id == "C5-04" || spec.id == "C5-05";
+    std::optional<std::vector<std::string>> expectedScripted;
+    if (!plannerScripted) {
+        expectedScripted = scriptExperienceCalls(experienceTrajectoriesFor(spec.id));
+    }
+
+    RobustnessCaseOutcome out = runRobustnessScenario(spec, attribution);
+    applyInferenceAudit(out, expectedScripted);
+    RobustnessMockResponses::reset();
     return out;
 }
 
