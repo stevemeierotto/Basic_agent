@@ -8,7 +8,6 @@
 
 #include "../include/default_planner.h"
 #include "../include/logger.h"
-#include <uuid/uuid.h> // Assuming available, if not use stub
 
 static std::string generate_uuid() {
     // Stub for now to avoid dependency issues if libuuid is not linked
