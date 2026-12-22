@@ -11,6 +11,19 @@ This document lists all third-party libraries and services used by basic_agent.
 - **Source**: https://github.com/nlohmann/json
 - **License File**: `third_party/json/LICENSE.MIT`
 
+### cpp-httplib (httplib.h)
+- **Version**: v0.72.0 (released 2026-12-18)
+- **License**: MIT License
+- **Purpose**: Engine HTTP/SSE server (`engine_http_transport.cpp`) and the HTTP clients used by tests
+- **Source**: https://github.com/yhirose/cpp-httplib
+- **Release**: https://github.com/yhirose/cpp-httplib/releases/tag/v0.72.0
+- **Upstream commit**: `573302761d94ac186b892938e112fec4e337f6da` (tag `v0.72.0`)
+- **Vendored file**: `third_party/httplib.h`
+- **SHA-256**: `f80415b523826eba32ce12cbcea998e90b0af70074216335baa1b61c677e5ed6`
+- **Git blob SHA**: `9d24c9e8011096b888082cfae5ba75899cfa3899`
+- **Vendoring method**: single upstream header copied byte-for-byte from the tagged commit, with no local modifications and no `CPPHTTPLIB_*` compile definitions (no TLS or compression backends). The header carries upstream's MIT notice.
+- **Scanner coverage**: not detected by Trivy or Dependabot; track upstream security advisories manually.
+
 ### libcurl
 - **Version**: 7.68.0+ (system library)
 - **License**: MIT-style (curl license)
@@ -71,12 +84,13 @@ vcpkg install curl
 ### Header-Only Libraries
 These are included directly in the project:
 - `include/json.hpp` - nlohmann/json single header
+- `third_party/httplib.h` - cpp-httplib single header
 
 ## License Compatibility
 
 All dependencies are compatible with the MIT License used by basic_agent:
 
-- **MIT License**: json.hpp, libcurl - ✅ Compatible
+- **MIT License**: json.hpp, cpp-httplib, libcurl - ✅ Compatible
 - **Apache 2.0**: Ollama - ✅ Compatible (more restrictive but compatible)
 - **Commercial Service**: OpenAI API - ✅ No license conflicts
 
@@ -85,6 +99,12 @@ All dependencies are compatible with the MIT License used by basic_agent:
 ### nlohmann/json
 ```
 Copyright (c) 2013-2022 Niels Lohmann
+Licensed under the MIT License
+```
+
+### cpp-httplib
+```
+Copyright (c) 2017 yhirose
 Licensed under the MIT License
 ```
 
@@ -105,9 +125,10 @@ Licensed under the Apache License, Version 2.0
 To update dependencies:
 
 1. **json.hpp**: Download latest single header from https://github.com/nlohmann/json/releases
-2. **libcurl**: Update through system package manager
-3. **Ollama**: Update through official installation method
-4. **Update this file** with new version numbers and license information
+2. **cpp-httplib**: Copy `httplib.h` unmodified from a tagged upstream release commit, verify its SHA-256 and git blob SHA, and record the tag, commit and hashes above
+3. **libcurl**: Update through system package manager
+4. **Ollama**: Update through official installation method
+5. **Update this file** with new version numbers and license information
 
 ## Security Considerations
 
