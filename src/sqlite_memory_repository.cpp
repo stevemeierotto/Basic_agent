@@ -33,6 +33,44 @@ static bool injectRestoreFail(const char* stage) {
 
 struct SQLiteMemoryRepository::DBHandle {
     sqlite3* handle = nullptr;
+
+    DBHandle() = default;
+    DBHandle(const DBHandle&) = delete;
+    DBHandle& operator=(const DBHandle&) = delete;
+    ~DBHandle() { close(); }
+
+    void close() noexcept {
+        if (!handle) {
+            return;
+        }
+        sqlite3* db = handle;
+        handle = nullptr;
+        // The authorizer points at the owning repository, whose members may
+        // already be destroyed when this runs from ~DBHandle.
+        sqlite3_set_authorizer(db, nullptr, nullptr);
+        const int rc = sqlite3_close(db);
+        if (rc == SQLITE_OK) {
+            return;
+        }
+        int statements = 0;
+        int active = 0;
+        for (sqlite3_stmt* stmt = sqlite3_next_stmt(db, nullptr); stmt;
+             stmt = sqlite3_next_stmt(db, stmt)) {
+            ++statements;
+            if (sqlite3_stmt_busy(stmt)) {
+                ++active;
+            }
+        }
+        std::cerr << "[SQLiteMemoryRepository] sqlite3_close failed: " << sqlite3_errstr(rc)
+                  << " (rc=" << rc << "), unfinalized statements=" << statements
+                  << " (active=" << active << "). Deferring with sqlite3_close_v2; the"
+                  << " connection stays allocated until those statements are finalized.\n";
+        const int deferred_rc = sqlite3_close_v2(db);
+        if (deferred_rc != SQLITE_OK) {
+            std::cerr << "[SQLiteMemoryRepository] sqlite3_close_v2 failed: "
+                      << sqlite3_errstr(deferred_rc) << " (rc=" << deferred_rc << ").\n";
+        }
+    }
 };
 
 SQLiteMemoryRepository::SQLiteMemoryRepository(const std::string& dbPath)
@@ -447,6 +485,9 @@ SQLiteMemoryRepository::SQLiteMemoryRepository(const std::string& dbPath)
 SQLiteMemoryRepository::~SQLiteMemoryRepository() {
     if (db_ && db_->handle && sqlite3_get_autocommit(db_->handle) == 0) {
         sqlite3_exec(db_->handle, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+    if (db_) {
+        db_->close();
     }
 }
 
