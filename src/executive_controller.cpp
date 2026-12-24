@@ -579,6 +579,8 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
                                               const std::string& mtcp_task_id,
                                               const std::vector<std::string>& fixed_evidence_roots,
                                               const Plan* fixed_experimental_plan) {
+    // Declared first: released only after the loop handoff has set running_.
+    GoalActivityScope activity(*this);
     // Admit before joining the previous loop so a newer goal keeps foreground
     // priority while that loop exits.
     ForegroundAdmission admission;
@@ -845,7 +847,33 @@ bool ExecutiveController::is_running() const {
     return running_;
 }
 
+bool ExecutiveController::has_active_goal() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_ != ControllerState::IDLE || running_ || goal_activity_depth_ > 0;
+}
+
+bool ExecutiveController::is_goal_processing() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_ || goal_activity_depth_ > 0) return true;
+    switch (state_) {
+        case ControllerState::PLANNING:
+        case ControllerState::EXECUTING_STEP:
+        case ControllerState::OBSERVING_RESULT:
+        case ControllerState::REVISING_PLAN:
+        case ControllerState::SCIENTIFIC_MODE:
+            return true;
+        case ControllerState::IDLE:
+        case ControllerState::COMPLETED:
+        case ControllerState::FAILED:
+        case ControllerState::ABORTED:
+            return false;
+    }
+    return false;
+}
+
 void ExecutiveController::resume_from_plan(const Plan& plan) {
+    // Declared first: released only after any loop handoff has set running_.
+    GoalActivityScope activity(*this);
     ForegroundAdmission admission;
     {
         std::unique_ptr<std::thread> thread_to_join;
@@ -2881,6 +2909,7 @@ void ExecutiveController::fail_continuation_cleanly_unlocked(const std::string& 
 }
 
 void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admission) {
+    GoalActivityScope activity(*this);
     std::string planner_goal;
     std::string continuation_brief;
     std::string predecessor_lineage;
@@ -3766,6 +3795,7 @@ void parkForGraphCampaignHalt(const char* boundary) {
 
 ExecutiveController::Stage2EvalBoundaryResult
 ExecutiveController::ensure_stage2_evaluation_durable() {
+    GoalActivityScope activity(*this);
     Stage2EvalBoundaryResult out;
     if (!memory_ || !llm_interface_) return out;
 
@@ -3887,6 +3917,7 @@ ExecutiveController::ensure_stage2_evaluation_durable() {
 }
 
 void ExecutiveController::run_post_disposition_experience_enrichment() {
+    GoalActivityScope activity(*this);
     if (!memory_ || !llm_interface_) return;
     std::string traj_id;
     std::string plan_id;

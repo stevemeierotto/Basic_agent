@@ -146,8 +146,7 @@ BasicAgentPlugin::BasicAgentPlugin()
     cmdProcessor.syncPromptConfig();
     memory.configureConsolidation(&llm, rag.engine.get());
     memory.setGoalActiveChecker([this]() {
-        return controller
-            && controller->get_state() != Thoth::ControllerState::IDLE;
+        return controller && controller->is_goal_processing();
     });
     memory.runStartupConsolidationDiscovery();
 
@@ -326,6 +325,10 @@ void BasicAgentPlugin::setActivePlanCommitObserverForTests(
     if (auto* repo = memory.getSQLiteRepo()) {
         repo->setActivePlanCommitObserverForTests(std::move(observer));
     }
+}
+
+void BasicAgentPlugin::setExecutionModeForTests(std::unique_ptr<Thoth::IExecutionMode> mode) {
+    if (controller) controller->set_execution_mode(std::move(mode));
 }
 
 void BasicAgentPlugin::checkResumablePlan() {

@@ -564,7 +564,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
             trace.requestId);
 
         // Phase 1 Stabilization: Log routing decision
-        bool goalActive = (controller && controller->get_state() != Thoth::ControllerState::IDLE);
+        bool goalActive = (controller && controller->has_active_goal());
         std::string mode = goalActive ? "PLAN_AWARE" : "CONVERSATIONAL";
         nlohmann::json indexes = goalActive ? nlohmann::json::array({"codebase_index"}) : nlohmann::json::array({"conversations_index"});
         
@@ -603,7 +603,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
             shouldBeGoal = true;
         }
 
-        if (shouldBeGoal && controller && controller->get_state() == Thoth::ControllerState::IDLE) {
+        if (shouldBeGoal && controller && !controller->has_active_goal()) {
             StructuredLogger::instance().log(
                 LogLevel::Info,
                 "command_processor",
@@ -620,7 +620,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
         ensureInitialized();
 
         // --- Sync Goal Context from Controller ---
-        if (controller && controller->get_state() != Thoth::ControllerState::IDLE) {
+        if (controller && controller->has_active_goal()) {
             auto currentPlan = controller->get_current_plan();
             if (!currentPlan.plan_id.empty()) {
                 std::string stepId = "";

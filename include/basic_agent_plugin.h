@@ -93,6 +93,9 @@ public:
     void setActivePlanCommitObserverForTests(
         Thoth::SQLiteMemoryRepository::ActivePlanCommitObserver observer);
 
+    /** Goal-activity wiring tests only. Same seam as ExecutiveController::set_execution_mode. */
+    void setExecutionModeForTests(std::unique_ptr<Thoth::IExecutionMode> mode);
+
     // --- Cognate UI Integration ---
     std::vector<Memory::CognateStrategyRecord> getAllStrategies() const;
     std::vector<Memory::CognateTrajectoryRecord> getAllTrajectories() const;

@@ -105,6 +105,20 @@ public:
     void abort(const std::string& reason = "");
     bool is_running() const;
 
+    /**
+     * Goal context for chat routing and chat goal detection. True for any
+     * non-IDLE state (terminal states included), a running loop, or synchronous
+     * goal work on a caller thread. IDLE alone does not mean "no goal": the
+     * controller reports IDLE between steps and during finalization.
+     */
+    bool has_active_goal() const;
+    /**
+     * Goal processing in progress (manual consolidation / rehydrate guard).
+     * Terminal states count only while a loop or synchronous goal work is still
+     * running. A durable reflection_pending latch alone is not processing.
+     */
+    bool is_goal_processing() const;
+
     // Resume from a persisted plan (loaded from SQLite or JSON)
     void resume_from_plan(const Plan& plan);
 
@@ -463,6 +477,32 @@ protected:
     std::mutex discovery_wait_mutex_;
     std::condition_variable discovery_cv_;
     std::unique_ptr<std::thread> discovery_thread_;
+
+private:
+    /**
+     * Synchronous goal work running on a caller thread (resume, reflection,
+     * Stage 2 evaluation, enrichment, continuation, goal admission). Nests.
+     * Construct and destroy only while mutex_ is not held.
+     */
+    class GoalActivityScope {
+    public:
+        explicit GoalActivityScope(ExecutiveController& controller) : controller_(controller) {
+            std::lock_guard<std::mutex> lock(controller_.mutex_);
+            ++controller_.goal_activity_depth_;
+        }
+        ~GoalActivityScope() {
+            std::lock_guard<std::mutex> lock(controller_.mutex_);
+            --controller_.goal_activity_depth_;
+        }
+        GoalActivityScope(const GoalActivityScope&) = delete;
+        GoalActivityScope& operator=(const GoalActivityScope&) = delete;
+
+    private:
+        ExecutiveController& controller_;
+    };
+
+    /** Guarded by mutex_. Open GoalActivityScope count. */
+    int goal_activity_depth_ = 0;
 };
 
 } // namespace Thoth
