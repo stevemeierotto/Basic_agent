@@ -81,6 +81,11 @@ Config::Config()
             (std::string(midEp) == "1" || std::string(midEp) == "true"
              || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
     }
+    if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
+        enable_methodology_extraction =
+            (std::string(methodExtract) == "1" || std::string(methodExtract) == "true"
+             || std::string(methodExtract) == "TRUE" || std::string(methodExtract) == "on");
+    }
     if (const char* evalPlans = std::getenv("THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS")) {
         allow_evaluate_tool_in_plans =
             (std::string(evalPlans) == "1" || std::string(evalPlans) == "true"
@@ -129,6 +134,11 @@ void Config::applyEnvironmentOverrides() {
         enable_mid_episode_reasoning_checkpoint =
             (std::string(midEp) == "1" || std::string(midEp) == "true"
              || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
+    }
+    if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
+        enable_methodology_extraction =
+            (std::string(methodExtract) == "1" || std::string(methodExtract) == "true"
+             || std::string(methodExtract) == "TRUE" || std::string(methodExtract) == "on");
     }
     if (const char* evalPlans = std::getenv("THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS")) {
         allow_evaluate_tool_in_plans =
@@ -222,6 +232,9 @@ bool Config::loadFromJson(const std::string& path) {
     if (j.contains("enable_mid_episode_reasoning_checkpoint")) {
         enable_mid_episode_reasoning_checkpoint = j["enable_mid_episode_reasoning_checkpoint"];
     }
+    if (j.contains("enable_methodology_extraction")) {
+        enable_methodology_extraction = j["enable_methodology_extraction"];
+    }
     if (j.contains("max_mid_episode_assessment_attempts")
         && j["max_mid_episode_assessment_attempts"].is_number_integer()) {
         const int value = j["max_mid_episode_assessment_attempts"].get<int>();
@@ -310,6 +323,7 @@ bool Config::saveToJson(const std::string& path) const {
     j["goal_wall_clock_budget_ms"] = goal_wall_clock_budget_ms;
     j["enable_assessment_guided_continuation"] = enable_assessment_guided_continuation;
     j["enable_mid_episode_reasoning_checkpoint"] = enable_mid_episode_reasoning_checkpoint;
+    j["enable_methodology_extraction"] = enable_methodology_extraction;
     j["max_mid_episode_assessment_attempts"] = max_mid_episode_assessment_attempts;
     j["mid_episode_assessment_delivery_chars"] = mid_episode_assessment_delivery_chars;
     j["enable_episodic_evaluation_publication"] = enable_episodic_evaluation_publication;

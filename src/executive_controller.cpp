@@ -10,6 +10,7 @@
 #include "../include/experience_capture.h"
 #include "../include/experience_evaluation.h"
 #include "../include/experience_skeleton.h"
+#include "../include/experience_methodology.h"
 #include "../include/experience_provenance.h"
 #include "../include/agent_context_retrieval.h"
 #include "../include/fixed_evidence_containment.h"
@@ -4002,6 +4003,85 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
                         || current_trajectory_.trajectory_id.empty()) {
                         try {
                             current_trajectory_ = Thoth::Trajectory::from_json(traj_skel);
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // EGAR Stage 3.2: provisional methodology extract. Default OFF. Independent
+    // of skeleton success; interrupted extracts recover when no
+    // methodology_extract / methodology_extract_failed evidence_key exists.
+    // Isolated generation ceiling 1024 does not change Config::max_tokens.
+    if (config_ && config_->enable_methodology_extraction) {
+        auto loaded_for_method = memory_->loadTrajectory(traj_id);
+        if (loaded_for_method) {
+            nlohmann::json traj_method;
+            try {
+                traj_method = nlohmann::json::parse(loaded_for_method->trajectory_json);
+            } catch (...) {
+                traj_method = nlohmann::json::object();
+            }
+            nlohmann::json capture_method =
+                traj_method.contains("capture") && traj_method["capture"].is_object()
+                    ? traj_method["capture"]
+                    : nlohmann::json::object();
+            capture_method =
+                Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture_method));
+            capture_method =
+                Thoth::ExperienceMethodology::ensureMethodologiesObject(std::move(capture_method));
+            if (!Thoth::ExperienceMethodology::methodologyExtractionAlreadyAttempted(
+                    capture_method, traj_id)) {
+                if (stop_requested_.load()) {
+                    return;
+                }
+                const std::size_t budget =
+                    Thoth::ExperienceEvaluation::resolveEvalBudgetChars(config_);
+                traj_method["capture"] = capture_method;
+                const auto built =
+                    Thoth::ExperienceMethodology::buildBudgetedMethodologyExtractionPrompt(
+                        traj_method, budget);
+                if (built.core_exceeds_budget) {
+                    Thoth::ExperienceMethodology::recordMethodologyExtractFailed(
+                        capture_method, traj_id, 0, /*core_exceeds_budget=*/true);
+                } else {
+                    Thoth::GenerationCallContext call;
+                    call.plan_id = plan_id;
+                    call.session_id = session;
+                    call.task_id = task;
+                    call.call_type = "experience_methodology";
+                    Thoth::GenerationCallScope scope(call);
+                    const Thoth::GenerationOutcome generated = llm_interface_->generateCall(
+                        built.prompt,
+                        Thoth::ExperienceMethodology::kMethodologyMaxTokens,
+                        {},
+                        call);
+                    bool applied = false;
+                    if (generated.ok) {
+                        applied = Thoth::ExperienceMethodology::applyMethodologyExtractionResult(
+                            capture_method,
+                            traj_method,
+                            traj_id,
+                            generated.text,
+                            0,
+                            built.truncated);
+                    }
+                    if (!applied) {
+                        Thoth::ExperienceMethodology::recordMethodologyExtractFailed(
+                            capture_method, traj_id);
+                    }
+                }
+                traj_method["capture"] = capture_method;
+                traj_method["capture_present"] = true;
+                (void)memory_->saveTrajectoryEvaluationJson(traj_id, traj_method.dump());
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (current_trajectory_.trajectory_id == traj_id
+                        || current_trajectory_.trajectory_id.empty()) {
+                        try {
+                            current_trajectory_ = Thoth::Trajectory::from_json(traj_method);
                         } catch (...) {
                         }
                     }

@@ -118,6 +118,12 @@ public:
      */
     bool enable_mid_episode_reasoning_checkpoint = false;
     /**
+     * EGAR Stage 3.2: provisional methodology extraction after skeleton capture
+     * (default OFF). Env: THOTH_METHODOLOGY_EXTRACTION=1.
+     * Does not promote, inject, or enable production reuse.
+     */
+    bool enable_methodology_extraction = false;
+    /**
      * Bound on attempted mid-episode assessment generateCall invocations
      * (including parse/provider failures), per active trajectory.
      */
