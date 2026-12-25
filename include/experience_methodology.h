@@ -53,12 +53,14 @@ inline nlohmann::json makeAbsentMethodologiesObject() {
 }
 
 inline nlohmann::json ensureMethodologiesObject(nlohmann::json capture) {
-    if (!capture.is_object()) capture = nlohmann::json::object();
+    if (!capture.is_object())
+        capture = nlohmann::json::object();
     if (!capture.contains("methodologies") || !capture["methodologies"].is_object()) {
         capture["methodologies"] = makeAbsentMethodologiesObject();
     } else {
         auto& methods = capture["methodologies"];
-        if (!methods.contains("schema_version")) methods["schema_version"] = kSchemaVersion;
+        if (!methods.contains("schema_version"))
+            methods["schema_version"] = kSchemaVersion;
         if (!methods.contains("status") || !methods["status"].is_string()) {
             methods["status"] = "absent";
         }
@@ -78,16 +80,18 @@ inline bool methodologyExtractionAlreadyAttempted(const nlohmann::json& capture,
     const auto& ev = (capture.contains("evaluation") && capture["evaluation"].is_object())
                          ? capture["evaluation"]
                          : nlohmann::json::object();
-    return ExperienceEvaluation::historyHasEvidenceKey(ev, methodologyExtractKey(trajectory_id))
-        || ExperienceEvaluation::historyHasEvidenceKey(
-               ev, methodologyExtractFailedKey(trajectory_id));
+    return ExperienceEvaluation::historyHasEvidenceKey(ev, methodologyExtractKey(trajectory_id)) ||
+           ExperienceEvaluation::historyHasEvidenceKey(ev,
+                                                       methodologyExtractFailedKey(trajectory_id));
 }
 
 inline nlohmann::json stringArrayOrEmpty(const nlohmann::json& v) {
     nlohmann::json out = nlohmann::json::array();
-    if (!v.is_array()) return out;
+    if (!v.is_array())
+        return out;
     for (const auto& item : v) {
-        if (item.is_string()) out.push_back(item.get<std::string>());
+        if (item.is_string())
+            out.push_back(item.get<std::string>());
     }
     return out;
 }
@@ -96,17 +100,17 @@ inline nlohmann::json stringArrayOrEmpty(const nlohmann::json& v) {
  * Mechanical evidence-ref check only. Reuses Stage 3.1 resolvers.
  * Does not judge semantic grounding or leakage.
  */
-inline std::optional<nlohmann::json> sanitizeMethodology(
-    const nlohmann::json& trajectory_json,
-    const nlohmann::json& raw,
-    const std::string& method_id) {
-    if (!raw.is_object()) return std::nullopt;
+inline std::optional<nlohmann::json> sanitizeMethodology(const nlohmann::json& trajectory_json,
+                                                         const nlohmann::json& raw,
+                                                         const std::string& method_id) {
+    if (!raw.is_object())
+        return std::nullopt;
 
     std::string uncertainty = "medium";
     if (raw.contains("uncertainty")) {
-        if (!raw["uncertainty"].is_string()
-            || !ExperienceSkeleton::normalizeUncertainty(raw["uncertainty"].get<std::string>(),
-                                                         uncertainty)) {
+        if (!raw["uncertainty"].is_string() ||
+            !ExperienceSkeleton::normalizeUncertainty(raw["uncertainty"].get<std::string>(),
+                                                      uncertainty)) {
             return std::nullopt;
         }
     }
@@ -119,11 +123,11 @@ inline std::optional<nlohmann::json> sanitizeMethodology(
             }
         }
     }
-    if (supporting.empty()) return std::nullopt;
+    if (supporting.empty())
+        return std::nullopt;
 
-    const std::string name = raw.contains("name") && raw["name"].is_string()
-                                 ? raw["name"].get<std::string>()
-                                 : "";
+    const std::string name =
+        raw.contains("name") && raw["name"].is_string() ? raw["name"].get<std::string>() : "";
     const std::string procedure = raw.contains("procedure") && raw["procedure"].is_string()
                                       ? raw["procedure"].get<std::string>()
                                       : "";
@@ -161,11 +165,10 @@ inline std::vector<std::string> collectConclusionPieces(const nlohmann::json& tr
             continue;
         }
         const auto& result_j = step["result"];
-        if (result_j.contains("data") && result_j["data"].is_object()
-            && result_j["data"].contains("response")
-            && result_j["data"]["response"].is_string()) {
-            pieces.push_back("- step=" + step.value("step_id", "") + " "
-                             + result_j["data"]["response"].get<std::string>() + "\n");
+        if (result_j.contains("data") && result_j["data"].is_object() &&
+            result_j["data"].contains("response") && result_j["data"]["response"].is_string()) {
+            pieces.push_back("- step=" + step.value("step_id", "") + " " +
+                             result_j["data"]["response"].get<std::string>() + "\n");
         }
     }
     return pieces;
@@ -185,10 +188,12 @@ inline std::vector<std::string> collectEvidencePieces(const nlohmann::json& traj
             continue;
         }
         for (const auto& ref : result_j["included_evidence"]) {
-            if (!ref.is_object()) continue;
+            if (!ref.is_object())
+                continue;
             const auto content =
                 ExperienceCapture::resolveIncludedEvidenceContent(trajectory_json, ref);
-            if (!content) continue;
+            if (!content)
+                continue;
             pieces.push_back("- ref=" + ref.dump() + "\n  content=" + *content + "\n");
         }
     }
@@ -201,11 +206,12 @@ inline std::vector<std::string> collectStepPieces(const nlohmann::json& trajecto
         return pieces;
     }
     for (const auto& step : trajectory_json["steps"]) {
-        if (!step.is_object()) continue;
-        std::string line = "- id=" + step.value("step_id", "")
-                           + " desc=" + step.value("description", "");
-        if (step.contains("error") && step["error"].is_string()
-            && !step["error"].get<std::string>().empty()) {
+        if (!step.is_object())
+            continue;
+        std::string line =
+            "- id=" + step.value("step_id", "") + " desc=" + step.value("description", "");
+        if (step.contains("error") && step["error"].is_string() &&
+            !step["error"].get<std::string>().empty()) {
             line += " error=" + step["error"].get<std::string>();
         }
         line += "\n";
@@ -220,12 +226,10 @@ inline std::vector<std::string> collectStepPieces(const nlohmann::json& trajecto
  * used: a long evidence body must not systematically drop the reasoning being
  * extracted. Leftover from a short side is donated after both first pieces.
  */
-inline void appendReasoningAndEvidence(std::string& body,
-                                       std::size_t& used,
+inline void appendReasoningAndEvidence(std::string& body, std::size_t& used,
                                        std::size_t body_budget,
                                        const std::vector<std::string>& conclusions,
-                                       const std::vector<std::string>& evidence,
-                                       bool& truncated) {
+                                       const std::vector<std::string>& evidence, bool& truncated) {
     const std::string conclusions_hdr =
         "[Model-generated conclusions / responses — reasoning actually performed; "
         "do not copy as the method]\n";
@@ -233,8 +237,7 @@ inline void appendReasoningAndEvidence(std::string& body,
 
     std::size_t reasoning_cap = body_budget;
     if (!conclusions.empty() && !evidence.empty() && body_budget > 0) {
-        const std::size_t first_reasoning =
-            conclusions_hdr.size() + conclusions.front().size();
+        const std::size_t first_reasoning = conclusions_hdr.size() + conclusions.front().size();
         const std::size_t first_evidence = evidence_hdr.size() + evidence.front().size();
         if (first_reasoning + first_evidence <= body_budget) {
             // Reserve the first evidence piece so later conclusions cannot crowd
@@ -251,8 +254,8 @@ inline void appendReasoningAndEvidence(std::string& body,
 
     std::size_t conclusion_index = 0;
     if (!conclusions.empty() && reasoning_cap > 0) {
-        if (!ExperienceEvaluation::appendOptional(
-                body, used, reasoning_cap, conclusions_hdr, truncated)) {
+        if (!ExperienceEvaluation::appendOptional(body, used, reasoning_cap, conclusions_hdr,
+                                                  truncated)) {
             truncated = true;
         } else {
             for (; conclusion_index < conclusions.size(); ++conclusion_index) {
@@ -266,11 +269,11 @@ inline void appendReasoningAndEvidence(std::string& body,
     }
 
     if (!evidence.empty()) {
-        if (ExperienceEvaluation::appendOptional(
-                body, used, body_budget, evidence_hdr, truncated)) {
+        if (ExperienceEvaluation::appendOptional(body, used, body_budget, evidence_hdr,
+                                                 truncated)) {
             for (const auto& piece : evidence) {
-                if (!ExperienceEvaluation::appendOptional(
-                        body, used, body_budget, piece, truncated)) {
+                if (!ExperienceEvaluation::appendOptional(body, used, body_budget, piece,
+                                                          truncated)) {
                     truncated = true;
                     break;
                 }
@@ -282,16 +285,16 @@ inline void appendReasoningAndEvidence(std::string& body,
 
     if (conclusion_index < conclusions.size()) {
         truncated = true;
-        if (conclusion_index == 0 && !conclusions.empty()
-            && body.find(conclusions_hdr) == std::string::npos) {
-            if (!ExperienceEvaluation::appendOptional(
-                    body, used, body_budget, conclusions_hdr, truncated)) {
+        if (conclusion_index == 0 && !conclusions.empty() &&
+            body.find(conclusions_hdr) == std::string::npos) {
+            if (!ExperienceEvaluation::appendOptional(body, used, body_budget, conclusions_hdr,
+                                                      truncated)) {
                 return;
             }
         }
         for (; conclusion_index < conclusions.size(); ++conclusion_index) {
-            if (!ExperienceEvaluation::appendOptional(
-                    body, used, body_budget, conclusions[conclusion_index], truncated)) {
+            if (!ExperienceEvaluation::appendOptional(body, used, body_budget,
+                                                      conclusions[conclusion_index], truncated)) {
                 break;
             }
         }
@@ -302,9 +305,9 @@ inline void appendReasoningAndEvidence(std::string& body,
  * Methodology prompt. Reuses Stage 2 budgeted fill. Does not include
  * capture.reasoning_skeletons. Canonical evidence refs only.
  */
-inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedMethodologyExtractionPrompt(
-    const nlohmann::json& trajectory_json,
-    std::size_t budget_chars) {
+inline ExperienceEvaluation::EvalPromptBuildResult
+buildBudgetedMethodologyExtractionPrompt(const nlohmann::json& trajectory_json,
+                                         std::size_t budget_chars) {
     ExperienceEvaluation::EvalPromptBuildResult result;
     result.budget_chars =
         budget_chars == 0 ? ExperienceEvaluation::kEvalMinBudgetChars : budget_chars;
@@ -390,11 +393,11 @@ inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedMethodologyExtra
 
     const auto steps = collectStepPieces(trajectory_json);
     if (!steps.empty()) {
-        if (ExperienceEvaluation::appendOptional(
-                body, used, body_budget, std::string("[Steps]\n"), truncated)) {
+        if (ExperienceEvaluation::appendOptional(body, used, body_budget, std::string("[Steps]\n"),
+                                                 truncated)) {
             for (const auto& line : steps) {
-                if (!ExperienceEvaluation::appendOptional(
-                        body, used, body_budget, line, truncated)) {
+                if (!ExperienceEvaluation::appendOptional(body, used, body_budget, line,
+                                                          truncated)) {
                     truncated = true;
                     break;
                 }
@@ -407,7 +410,8 @@ inline ExperienceEvaluation::EvalPromptBuildResult buildBudgetedMethodologyExtra
     result.truncated = truncated;
     result.body_chars = used;
     result.prompt = core_text + body;
-    if (truncated) result.prompt += "\n[eval_context_truncated=true]\n";
+    if (truncated)
+        result.prompt += "\n[eval_context_truncated=true]\n";
     return result;
 }
 
@@ -418,25 +422,20 @@ inline void recordMethodologyExtractHistory(nlohmann::json& capture,
                                             std::int64_t at_ms) {
     capture = ExperienceEvaluation::ensureEvaluationObject(std::move(capture));
     ExperienceEvaluation::AxisUpdate none;
-    ExperienceEvaluation::mergeEvaluationUpdate(capture,
-                                                trigger,
-                                                evidence_key,
-                                                "experience_methodology",
-                                                none,
-                                                none,
-                                                evidence_refs.is_array() ? evidence_refs
-                                                                        : nlohmann::json::array(),
-                                                at_ms);
+    ExperienceEvaluation::mergeEvaluationUpdate(
+        capture, trigger, evidence_key, "experience_methodology", none, none,
+        evidence_refs.is_array() ? evidence_refs : nlohmann::json::array(), at_ms);
 }
 
 inline bool applyMethodologyExtractionResult(nlohmann::json& capture,
                                              const nlohmann::json& trajectory_json,
                                              const std::string& trajectory_id,
-                                             const std::string& model_text,
-                                             std::int64_t at_ms = 0,
+                                             const std::string& model_text, std::int64_t at_ms = 0,
                                              bool truncated = false) {
-    if (at_ms <= 0) at_ms = ExperienceEvaluation::nowMs();
-    if (methodologyExtractionAlreadyAttempted(capture, trajectory_id)) return false;
+    if (at_ms <= 0)
+        at_ms = ExperienceEvaluation::nowMs();
+    if (methodologyExtractionAlreadyAttempted(capture, trajectory_id))
+        return false;
 
     std::string json_text = model_text;
     const auto start = json_text.find('{');
@@ -451,7 +450,8 @@ inline bool applyMethodologyExtractionResult(nlohmann::json& capture,
     } catch (...) {
         return false;
     }
-    if (!parsed.is_object()) return false;
+    if (!parsed.is_object())
+        return false;
 
     nlohmann::json raw_list = nlohmann::json::array();
     if (parsed.contains("methodologies") && parsed["methodologies"].is_array()) {
@@ -462,8 +462,8 @@ inline bool applyMethodologyExtractionResult(nlohmann::json& capture,
         return false;
     }
 
-    nlohmann::json traj_view = trajectory_json.is_object() ? trajectory_json
-                                                           : nlohmann::json::object();
+    nlohmann::json traj_view =
+        trajectory_json.is_object() ? trajectory_json : nlohmann::json::object();
     traj_view["capture"] = capture;
 
     nlohmann::json cleaned = nlohmann::json::array();
@@ -488,39 +488,35 @@ inline bool applyMethodologyExtractionResult(nlohmann::json& capture,
           {"semantic_grounding", "provisional"}}},
     };
     nlohmann::json refs = nlohmann::json::array();
-    if (truncated) refs.push_back({{"type", "flag"}, {"id", "eval_context_truncated"}});
+    if (truncated)
+        refs.push_back({{"type", "flag"}, {"id", "eval_context_truncated"}});
     refs.push_back({{"type", "method_count"}, {"id", std::to_string(cleaned.size())}});
-    recordMethodologyExtractHistory(capture,
-                                    methodologyExtractKey(trajectory_id),
-                                    "methodology_extract",
-                                    refs,
-                                    at_ms);
+    recordMethodologyExtractHistory(capture, methodologyExtractKey(trajectory_id),
+                                    "methodology_extract", refs, at_ms);
     return true;
 }
 
 inline void recordMethodologyExtractFailed(nlohmann::json& capture,
-                                           const std::string& trajectory_id,
-                                           std::int64_t at_ms = 0,
+                                           const std::string& trajectory_id, std::int64_t at_ms = 0,
                                            bool core_exceeds_budget = false) {
-    if (at_ms <= 0) at_ms = ExperienceEvaluation::nowMs();
-    if (methodologyExtractionAlreadyAttempted(capture, trajectory_id)) return;
+    if (at_ms <= 0)
+        at_ms = ExperienceEvaluation::nowMs();
+    if (methodologyExtractionAlreadyAttempted(capture, trajectory_id))
+        return;
     capture = ensureMethodologiesObject(std::move(capture));
     capture["methodologies"]["status"] = "extract_failed";
     capture["methodologies"]["verified"] = false;
     capture["methodologies"]["updated_at_ms"] = at_ms;
-    if (!capture["methodologies"].contains("methods")
-        || !capture["methodologies"]["methods"].is_array()) {
+    if (!capture["methodologies"].contains("methods") ||
+        !capture["methodologies"]["methods"].is_array()) {
         capture["methodologies"]["methods"] = nlohmann::json::array();
     }
     nlohmann::json refs = nlohmann::json::array();
     if (core_exceeds_budget) {
         refs.push_back({{"type", "flag"}, {"id", "eval_core_exceeds_budget"}});
     }
-    recordMethodologyExtractHistory(capture,
-                                    methodologyExtractFailedKey(trajectory_id),
-                                    "methodology_extract_failed",
-                                    refs,
-                                    at_ms);
+    recordMethodologyExtractHistory(capture, methodologyExtractFailedKey(trajectory_id),
+                                    "methodology_extract_failed", refs, at_ms);
 }
 
 } // namespace ExperienceMethodology

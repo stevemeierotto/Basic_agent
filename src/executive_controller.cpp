@@ -4032,8 +4032,8 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
                 Thoth::ExperienceEvaluation::ensureEvaluationObject(std::move(capture_method));
             capture_method =
                 Thoth::ExperienceMethodology::ensureMethodologiesObject(std::move(capture_method));
-            if (!Thoth::ExperienceMethodology::methodologyExtractionAlreadyAttempted(
-                    capture_method, traj_id)) {
+            if (!Thoth::ExperienceMethodology::methodologyExtractionAlreadyAttempted(capture_method,
+                                                                                     traj_id)) {
                 if (stop_requested_.load()) {
                     return;
                 }
@@ -4054,23 +4054,17 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
                     call.call_type = "experience_methodology";
                     Thoth::GenerationCallScope scope(call);
                     const Thoth::GenerationOutcome generated = llm_interface_->generateCall(
-                        built.prompt,
-                        Thoth::ExperienceMethodology::kMethodologyMaxTokens,
-                        {},
+                        built.prompt, Thoth::ExperienceMethodology::kMethodologyMaxTokens, {},
                         call);
                     bool applied = false;
                     if (generated.ok) {
                         applied = Thoth::ExperienceMethodology::applyMethodologyExtractionResult(
-                            capture_method,
-                            traj_method,
-                            traj_id,
-                            generated.text,
-                            0,
+                            capture_method, traj_method, traj_id, generated.text, 0,
                             built.truncated);
                     }
                     if (!applied) {
-                        Thoth::ExperienceMethodology::recordMethodologyExtractFailed(
-                            capture_method, traj_id);
+                        Thoth::ExperienceMethodology::recordMethodologyExtractFailed(capture_method,
+                                                                                     traj_id);
                     }
                 }
                 traj_method["capture"] = capture_method;
@@ -4078,8 +4072,8 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
                 (void)memory_->saveTrajectoryEvaluationJson(traj_id, traj_method.dump());
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (current_trajectory_.trajectory_id == traj_id
-                        || current_trajectory_.trajectory_id.empty()) {
+                    if (current_trajectory_.trajectory_id == traj_id ||
+                        current_trajectory_.trajectory_id.empty()) {
                         try {
                             current_trajectory_ = Thoth::Trajectory::from_json(traj_method);
                         } catch (...) {

@@ -83,8 +83,8 @@ Config::Config()
     }
     if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
         enable_methodology_extraction =
-            (std::string(methodExtract) == "1" || std::string(methodExtract) == "true"
-             || std::string(methodExtract) == "TRUE" || std::string(methodExtract) == "on");
+            (std::string(methodExtract) == "1" || std::string(methodExtract) == "true" ||
+             std::string(methodExtract) == "TRUE" || std::string(methodExtract) == "on");
     }
     if (const char* evalPlans = std::getenv("THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS")) {
         allow_evaluate_tool_in_plans =
@@ -137,8 +137,8 @@ void Config::applyEnvironmentOverrides() {
     }
     if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
         enable_methodology_extraction =
-            (std::string(methodExtract) == "1" || std::string(methodExtract) == "true"
-             || std::string(methodExtract) == "TRUE" || std::string(methodExtract) == "on");
+            (std::string(methodExtract) == "1" || std::string(methodExtract) == "true" ||
+             std::string(methodExtract) == "TRUE" || std::string(methodExtract) == "on");
     }
     if (const char* evalPlans = std::getenv("THOTH_ALLOW_EVALUATE_TOOL_IN_PLANS")) {
         allow_evaluate_tool_in_plans =
