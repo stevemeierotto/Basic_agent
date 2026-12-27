@@ -657,7 +657,7 @@ std::string extractPriorLlmResponseText(const PriorStepContext& prior) {
 }
 
 std::string fullIntermediateConclusionPiece(const std::string& step_id,
-                                           const std::string& response) {
+                                            const std::string& response) {
     std::ostringstream block;
     block << "--- prior_step:" << step_id << " (provisional) ---\n";
     block << response;
@@ -669,10 +669,8 @@ std::string fullIntermediateConclusionPiece(const std::string& step_id,
 }
 
 std::string buildPriorIntermediateConclusionsSection(
-    const PlanStep& consumer,
-    const std::vector<PriorStepContext>& priorSteps,
-    std::size_t remainingBudget,
-    IntermediateConclusionProvenance& provenance) {
+    const PlanStep& consumer, const std::vector<PriorStepContext>& priorSteps,
+    std::size_t remainingBudget, IntermediateConclusionProvenance& provenance) {
     provenance.included = nlohmann::json::array();
     provenance.delivery = "none";
     provenance.truncated = false;
@@ -729,8 +727,8 @@ std::string buildPriorIntermediateConclusionsSection(
         allFullBytes += fullIntermediateConclusionPiece(c.step_id, c.response).size();
     }
     if (allFullBytes > remainingBudget) {
-        std::unordered_set<std::string> direct(
-            consumer.depends_on.begin(), consumer.depends_on.end());
+        std::unordered_set<std::string> direct(consumer.depends_on.begin(),
+                                               consumer.depends_on.end());
         if (!direct.empty() && candidates.size() > 1) {
             std::vector<Candidate> preferred;
             std::vector<Candidate> rest;
@@ -743,8 +741,7 @@ std::string buildPriorIntermediateConclusionsSection(
                     rest.push_back(std::move(candidate));
                 }
             }
-            preferred.insert(preferred.end(),
-                             std::make_move_iterator(rest.begin()),
+            preferred.insert(preferred.end(), std::make_move_iterator(rest.begin()),
                              std::make_move_iterator(rest.end()));
             candidates.swap(preferred);
         }
@@ -771,8 +768,7 @@ std::string buildPriorIntermediateConclusionsSection(
             continue;
         }
 
-        const std::string fullPiece =
-            fullIntermediateConclusionPiece(c.step_id, c.response);
+        const std::string fullPiece = fullIntermediateConclusionPiece(c.step_id, c.response);
 
         if (used + fullPiece.size() <= remainingBudget) {
             body << fullPiece;
