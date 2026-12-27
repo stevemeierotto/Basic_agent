@@ -1012,8 +1012,8 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     }
 
     const std::size_t remainingAfterIntermediate =
-        (remainingAfterBase > intermediateText.size())
-            ? (remainingAfterBase - intermediateText.size())
+        (remainingAfterComputation > intermediateText.size())
+            ? (remainingAfterComputation - intermediateText.size())
             : 0;
 
     // Option A: truncatable in-episode checkpoint after intermediates, before lineage.
