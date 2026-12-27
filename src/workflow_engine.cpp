@@ -36,9 +36,11 @@
 #include "../include/logger.h"
 #include "../include/retrieval_step_query.h"
 #include "../include/evaluate_step_operands.h"
+#include "../include/utf8_text.h"
 #include <chrono>
 #include <algorithm>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <cstdlib>
 #include <thread>
@@ -628,6 +630,9 @@ std::string buildVerifiedComputationsSection(
  * Prior in-episode LLM conclusions for later LLM synthesis.
  * Evidence budget is never reduced for this section. Empty text when there are
  * no candidates or none fit — preserves byte-identical single-LLM prompts.
+ * When every conclusion fits, plan order is preserved. Under leftover-budget
+ * pressure, successful conclusions from the consumer's direct declared
+ * dependencies are packed before other prior conclusions.
  *
  * delivery (overall / per entry): none | full | partial | omitted
  */
@@ -651,7 +656,20 @@ std::string extractPriorLlmResponseText(const PriorStepContext& prior) {
     return data["response"].get<std::string>();
 }
 
+std::string fullIntermediateConclusionPiece(const std::string& step_id,
+                                           const std::string& response) {
+    std::ostringstream block;
+    block << "--- prior_step:" << step_id << " (provisional) ---\n";
+    block << response;
+    if (!response.empty() && response.back() != '\n') {
+        block << "\n";
+    }
+    block << "\n";
+    return block.str();
+}
+
 std::string buildPriorIntermediateConclusionsSection(
+    const PlanStep& consumer,
     const std::vector<PriorStepContext>& priorSteps,
     std::size_t remainingBudget,
     IntermediateConclusionProvenance& provenance) {
@@ -706,6 +724,32 @@ std::string buildPriorIntermediateConclusionsSection(
         return {};
     }
 
+    std::size_t allFullBytes = headerText.size();
+    for (const auto& c : candidates) {
+        allFullBytes += fullIntermediateConclusionPiece(c.step_id, c.response).size();
+    }
+    if (allFullBytes > remainingBudget) {
+        std::unordered_set<std::string> direct(
+            consumer.depends_on.begin(), consumer.depends_on.end());
+        if (!direct.empty() && candidates.size() > 1) {
+            std::vector<Candidate> preferred;
+            std::vector<Candidate> rest;
+            preferred.reserve(candidates.size());
+            rest.reserve(candidates.size());
+            for (auto& candidate : candidates) {
+                if (direct.find(candidate.step_id) != direct.end()) {
+                    preferred.push_back(std::move(candidate));
+                } else {
+                    rest.push_back(std::move(candidate));
+                }
+            }
+            preferred.insert(preferred.end(),
+                             std::make_move_iterator(rest.begin()),
+                             std::make_move_iterator(rest.end()));
+            candidates.swap(preferred);
+        }
+    }
+
     std::ostringstream body;
     std::size_t used = headerText.size();
     bool anyFull = false;
@@ -727,14 +771,8 @@ std::string buildPriorIntermediateConclusionsSection(
             continue;
         }
 
-        std::ostringstream block;
-        block << "--- prior_step:" << c.step_id << " (provisional) ---\n";
-        block << c.response;
-        if (!c.response.empty() && c.response.back() != '\n') {
-            block << "\n";
-        }
-        block << "\n";
-        const std::string fullPiece = block.str();
+        const std::string fullPiece =
+            fullIntermediateConclusionPiece(c.step_id, c.response);
 
         if (used + fullPiece.size() <= remainingBudget) {
             body << fullPiece;
@@ -772,7 +810,7 @@ std::string buildPriorIntermediateConclusionsSection(
 
         const std::size_t room = remainingBudget - used - linePrefix.size()
             - std::char_traits<char>::length(kTruncMarker);
-        std::string delivered = c.response.substr(0, room);
+        std::string delivered = Thoth::Utf8::truncatePrefix(c.response, room);
         std::ostringstream partialBlock;
         partialBlock << linePrefix << delivered << kTruncMarker;
         const std::string piece = partialBlock.str();
@@ -972,7 +1010,7 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
 
     IntermediateConclusionProvenance intermediateProv;
     const std::string intermediateText = buildPriorIntermediateConclusionsSection(
-        context.prior_steps, remainingAfterComputation, intermediateProv);
+        step, context.prior_steps, remainingAfterComputation, intermediateProv);
     if (intermediateOut) {
         *intermediateOut = intermediateProv;
     }
