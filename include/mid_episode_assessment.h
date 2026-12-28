@@ -11,8 +11,10 @@
  */
 #pragma once
 
+#include "alp_sha256.h"
 #include "experience_evaluation.h"
 #include "json.hpp"
+#include "utf8_text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -340,26 +342,418 @@ inline void appendAcceptedRecord(nlohmann::json& capture, nlohmann::json record)
     }
 }
 
-/** Compact in-episode body for the assessor (conclusions preferred). */
-inline std::string buildCompactTrajectoryBody(const nlohmann::json& trajectory_json,
-                                              std::size_t budget_chars = kDefaultPromptBodyChars) {
+namespace packing_detail {
+
+inline constexpr const char* kRetrievedHeader = "[Retrieved Context]\n";
+inline constexpr const char* kDeliveredHeader = "[Delivered Evidence]\n";
+inline constexpr const char* kConclusionHeader =
+    "[Prior Intermediate Conclusions]\n"
+    "The following are earlier model conclusions from this episode. "
+    "They are provisional, model-generated information — not retrieved evidence.\n";
+inline constexpr const char* kOtherHeader = "[Other Episode Steps]\n";
+
+inline std::string fileBasename(const std::string& path) {
+    const auto slash = path.find_last_of("/\\");
+    if (slash == std::string::npos)
+        return path;
+    return path.substr(slash + 1);
+}
+
+inline std::string omittedMarker(const char* section) {
+    return std::string("[omitted section=") + section + "]\n";
+}
+
+inline std::string truncatedMarker(const char* section, std::size_t omitted_chars) {
+    return std::string("\n[truncated section=") + section +
+           " omitted_chars=" + std::to_string(omitted_chars) + "]\n";
+}
+
+inline std::string overflowMarker(std::size_t budget_chars) {
+    // Compact enough to fit the 24-character overflow regression budget in full.
+    return std::string("[overflow budget=") + std::to_string(budget_chars) + "]\n";
+}
+
+inline const nlohmann::json* stepResultObject(const nlohmann::json& step) {
+    if (!step.contains("result") || !step["result"].is_object())
+        return nullptr;
+    return &step["result"];
+}
+
+inline const nlohmann::json* retrievalChunks(const nlohmann::json& step) {
+    const auto* result = stepResultObject(step);
+    if (!result)
+        return nullptr;
+    if (result->contains("data") && (*result)["data"].is_object() &&
+        (*result)["data"].contains("chunks") && (*result)["data"]["chunks"].is_array()) {
+        return &(*result)["data"]["chunks"];
+    }
+    if (result->contains("chunks") && (*result)["chunks"].is_array()) {
+        return &(*result)["chunks"];
+    }
+    return nullptr;
+}
+
+inline std::string llmResponseText(const nlohmann::json& step) {
+    const auto* result = stepResultObject(step);
+    if (!result)
+        return {};
+    if (result->contains("data") && (*result)["data"].is_object() &&
+        (*result)["data"].contains("response") && (*result)["data"]["response"].is_string()) {
+        return (*result)["data"]["response"].get<std::string>();
+    }
+    if (result->contains("response") && (*result)["response"].is_string()) {
+        return result->at("response").get<std::string>();
+    }
+    return {};
+}
+
+inline const nlohmann::json* includedEvidenceArray(const nlohmann::json& step) {
+    const auto* result = stepResultObject(step);
+    if (!result)
+        return nullptr;
+    if (result->contains("included_evidence") && (*result)["included_evidence"].is_array()) {
+        return &(*result)["included_evidence"];
+    }
+    return nullptr;
+}
+
+inline bool stepTypeIs(const nlohmann::json& step, int expected) {
+    return step.contains("type") && step["type"].is_number_integer() &&
+           step["type"].get<int>() == expected;
+}
+
+inline bool isRetrievalStep(const nlohmann::json& step) {
+    if (stepTypeIs(step, 1))
+        return true;
+    return retrievalChunks(step) != nullptr;
+}
+
+inline bool isLlmStep(const nlohmann::json& step) {
+    if (stepTypeIs(step, 2))
+        return true;
+    if (includedEvidenceArray(step) != nullptr)
+        return true;
+    return !llmResponseText(step).empty();
+}
+
+inline std::string fitSection(const std::string& full, std::size_t alloc, const char* section) {
+    if (alloc == 0)
+        return {};
+    if (full.size() <= alloc)
+        return full;
+    const std::string omitted = omittedMarker(section);
+    if (full.empty()) {
+        return Utf8::truncatePrefix(omitted, alloc);
+    }
+    const std::string marker = truncatedMarker(section, full.size());
+    if (alloc <= marker.size()) {
+        return Utf8::truncatePrefix(omitted, alloc);
+    }
+    const std::size_t prefix_budget = alloc - marker.size();
+    std::string prefix = Utf8::truncatePrefix(full, prefix_budget);
+    const std::size_t omitted_chars = full.size() - prefix.size();
+    std::string out = prefix + truncatedMarker(section, omitted_chars);
+    if (out.size() > alloc) {
+        out = Utf8::truncatePrefix(out, alloc);
+    }
+    return out;
+}
+
+inline std::vector<std::size_t> waterfillAllocations(const std::vector<std::size_t>& demand,
+                                                     const std::vector<const char*>& names,
+                                                     std::size_t budget) {
+    const std::size_t n = demand.size();
+    std::vector<std::size_t> alloc(n, 0);
+    if (n == 0 || budget == 0)
+        return alloc;
+
+    std::vector<std::size_t> floor(n, 0);
+    std::size_t floor_sum = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string mark = omittedMarker(names[i]);
+        floor[i] = std::min(demand[i], std::max<std::size_t>(mark.size(), 1));
+        if (demand[i] == 0)
+            floor[i] = 0;
+        floor_sum += floor[i];
+    }
+    if (floor_sum > budget) {
+        return alloc;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        alloc[i] = floor[i];
+    }
+    std::size_t remaining = budget - floor_sum;
+    bool progressed = true;
+    while (remaining > 0 && progressed) {
+        progressed = false;
+        std::size_t needy = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (alloc[i] < demand[i])
+                ++needy;
+        }
+        if (needy == 0)
+            break;
+        const std::size_t share = std::max<std::size_t>(1, remaining / needy);
+        for (std::size_t i = 0; i < n && remaining > 0; ++i) {
+            if (alloc[i] >= demand[i])
+                continue;
+            const std::size_t need = demand[i] - alloc[i];
+            const std::size_t give = std::min({need, share, remaining});
+            if (give == 0)
+                continue;
+            alloc[i] += give;
+            remaining -= give;
+            progressed = true;
+        }
+    }
+    return alloc;
+}
+
+inline std::string buildRetrievedSection(const nlohmann::json& trajectory_json) {
     std::ostringstream oss;
+    oss << kRetrievedHeader;
+    int chunk_count = 0;
+    if (trajectory_json.contains("steps") && trajectory_json["steps"].is_array()) {
+        for (const auto& step : trajectory_json["steps"]) {
+            if (!step.is_object() || !isRetrievalStep(step))
+                continue;
+            const auto* chunks = retrievalChunks(step);
+            if (!chunks)
+                continue;
+            const std::string step_id = step.value("step_id", "");
+            for (std::size_t i = 0; i < chunks->size(); ++i) {
+                const auto& chunk = (*chunks)[i];
+                if (!chunk.is_object())
+                    continue;
+                const std::string file = chunk.value("file", "");
+                const std::string content = chunk.value("content", "");
+                oss << "--- " << fileBasename(file) << " ---\n";
+                oss << "source_step_id=" << step_id << " chunk_index=" << i
+                    << " content_sha256=" << sha256Hex(content) << "\n";
+                oss << content;
+                if (!content.empty() && content.back() != '\n')
+                    oss << "\n";
+                oss << "\n";
+                ++chunk_count;
+            }
+        }
+    }
+    if (chunk_count == 0) {
+        oss << "No retrieved evidence recorded.\n";
+    }
+    return oss.str();
+}
+
+inline std::string buildDeliveredSection(const nlohmann::json& trajectory_json) {
+    std::ostringstream oss;
+    oss << kDeliveredHeader;
+    int ref_count = 0;
+    int llm_count = 0;
+    if (trajectory_json.contains("steps") && trajectory_json["steps"].is_array()) {
+        for (const auto& step : trajectory_json["steps"]) {
+            if (!step.is_object() || !isLlmStep(step))
+                continue;
+            ++llm_count;
+            const std::string consumer = step.value("step_id", "");
+            const auto* refs = includedEvidenceArray(step);
+            if (!refs || refs->empty()) {
+                oss << "- consumer_step=" << consumer << " delivered evidence unavailable\n";
+                continue;
+            }
+            for (const auto& ref : *refs) {
+                if (!ref.is_object())
+                    continue;
+                oss << "- consumer_step=" << consumer
+                    << " source_step_id=" << ref.value("source_step_id", "")
+                    << " file=" << fileBasename(ref.value("file", ""))
+                    << " content_sha256=" << ref.value("content_sha256", "");
+                if (ref.contains("chunk_index") && ref["chunk_index"].is_number_integer()) {
+                    oss << " chunk_index=" << ref["chunk_index"].get<int>();
+                }
+                oss << "\n";
+                ++ref_count;
+            }
+        }
+    }
+    if (llm_count == 0) {
+        oss << "No delivered evidence recorded.\n";
+    } else if (ref_count == 0) {
+        // Per-step unavailable lines already emitted.
+    }
+    return oss.str();
+}
+
+inline std::string buildConclusionSection(const nlohmann::json& trajectory_json) {
+    std::ostringstream oss;
+    oss << kConclusionHeader;
+    int llm_count = 0;
+    if (trajectory_json.contains("steps") && trajectory_json["steps"].is_array()) {
+        for (const auto& step : trajectory_json["steps"]) {
+            if (!step.is_object() || !isLlmStep(step))
+                continue;
+            ++llm_count;
+            oss << "--- prior_step:" << step.value("step_id", "");
+            const auto* result = stepResultObject(step);
+            if (result && result->contains("finish_reason") &&
+                (*result)["finish_reason"].is_string()) {
+                oss << " finish_reason=" << (*result)["finish_reason"].get<std::string>();
+            }
+            oss << " ---\n";
+            oss << "desc=" << step.value("description", "") << "\n";
+            const std::string response = llmResponseText(step);
+            oss << response;
+            if (!response.empty() && response.back() != '\n')
+                oss << "\n";
+            if (step.contains("error") && step["error"].is_string() &&
+                !step["error"].get<std::string>().empty()) {
+                oss << "error=" << step["error"].get<std::string>() << "\n";
+            }
+            oss << "\n";
+        }
+    }
+    if (llm_count == 0) {
+        oss << "No provisional model conclusions recorded.\n";
+    }
+    return oss.str();
+}
+
+struct RetrievedChunk {
+    std::string step_id;
+    std::string basename;
+    std::string content;
+    std::string sha;
+    std::size_t index = 0;
+};
+
+inline std::vector<RetrievedChunk> collectRetrievedChunks(const nlohmann::json& trajectory_json) {
+    std::vector<RetrievedChunk> out;
+    if (!trajectory_json.contains("steps") || !trajectory_json["steps"].is_array()) {
+        return out;
+    }
+    for (const auto& step : trajectory_json["steps"]) {
+        if (!step.is_object() || !isRetrievalStep(step))
+            continue;
+        const auto* chunks = retrievalChunks(step);
+        if (!chunks)
+            continue;
+        const std::string step_id = step.value("step_id", "");
+        for (std::size_t i = 0; i < chunks->size(); ++i) {
+            const auto& chunk = (*chunks)[i];
+            if (!chunk.is_object())
+                continue;
+            RetrievedChunk rec;
+            rec.step_id = step_id;
+            rec.basename = fileBasename(chunk.value("file", ""));
+            rec.content = chunk.value("content", "");
+            rec.sha = sha256Hex(rec.content);
+            rec.index = i;
+            out.push_back(std::move(rec));
+        }
+    }
+    return out;
+}
+
+inline std::string retrievedChunkMeta(const RetrievedChunk& chunk) {
+    std::ostringstream oss;
+    oss << "--- " << chunk.basename << " ---\n";
+    oss << "source_step_id=" << chunk.step_id << " chunk_index=" << chunk.index
+        << " content_sha256=" << chunk.sha << "\n";
+    return oss.str();
+}
+
+inline std::string fitRetrievedSection(const std::string& full,
+                                       const nlohmann::json& trajectory_json, std::size_t alloc) {
+    if (alloc == 0)
+        return {};
+    if (full.size() <= alloc)
+        return full;
+
+    const auto chunks = collectRetrievedChunks(trajectory_json);
+    const std::string omitted = omittedMarker("retrieved_context");
+    const std::string marker_reserve = truncatedMarker("retrieved_context", full.size());
+    if (alloc <= marker_reserve.size()) {
+        return Utf8::truncatePrefix(omitted, alloc);
+    }
+
+    std::string out = kRetrievedHeader;
+    if (out.size() + marker_reserve.size() > alloc) {
+        return Utf8::truncatePrefix(omitted, alloc);
+    }
+
+    std::vector<std::size_t> included;
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        const std::string meta = retrievedChunkMeta(chunks[i]);
+        if (out.size() + meta.size() + marker_reserve.size() > alloc) {
+            break;
+        }
+        out += meta;
+        included.push_back(i);
+    }
+
+    for (std::size_t idx : included) {
+        const std::string& content = chunks[idx].content;
+        std::string piece = content;
+        if (!piece.empty() && piece.back() != '\n')
+            piece.push_back('\n');
+        piece.push_back('\n');
+        if (out.size() + piece.size() + marker_reserve.size() <= alloc) {
+            out += piece;
+            continue;
+        }
+        const std::size_t room = alloc - marker_reserve.size() - out.size();
+        if (room > 0) {
+            out += Utf8::truncatePrefix(piece, room);
+        }
+        break;
+    }
+
+    if (chunks.empty()) {
+        const std::string none = "No retrieved evidence recorded.\n";
+        if (out.size() + none.size() + marker_reserve.size() <= alloc) {
+            out += none;
+        }
+    }
+
+    const std::size_t omitted_chars = full.size() > out.size() ? full.size() - out.size() : 0;
+    if (omitted_chars > 0) {
+        out += truncatedMarker("retrieved_context", omitted_chars);
+    }
+    if (out.size() > alloc) {
+        out = Utf8::truncatePrefix(out, alloc);
+    }
+    if (!Utf8::isWellFormed(out)) {
+        out = Utf8::replaceMalformedBytesPreservingLength(out);
+        if (out.size() > alloc) {
+            out = Utf8::truncatePrefix(out, alloc);
+        }
+    }
+    return out;
+}
+
+inline std::string buildOtherSection(const nlohmann::json& trajectory_json) {
+    std::ostringstream oss;
+    int other_count = 0;
     if (trajectory_json.contains("steps") && trajectory_json["steps"].is_array()) {
         for (const auto& step : trajectory_json["steps"]) {
             if (!step.is_object()) continue;
+            if (isRetrievalStep(step) || isLlmStep(step)) {
+                if (isRetrievalStep(step) && step.contains("error") && step["error"].is_string() &&
+                    !step["error"].get<std::string>().empty()) {
+                    if (other_count == 0)
+                        oss << kOtherHeader;
+                    oss << "- step_id=" << step.value("step_id", "")
+                        << " retrieval_error=" << step["error"].get<std::string>() << "\n";
+                    ++other_count;
+                }
+                continue;
+            }
+            if (other_count == 0)
+                oss << kOtherHeader;
             oss << "- step_id=" << step.value("step_id", "")
                 << " desc=" << step.value("description", "");
             if (step.contains("result")) {
                 const auto& result = step["result"];
-                if (result.is_object()) {
-                    if (result.contains("response") && result["response"].is_string()) {
-                        oss << " response=" << result["response"].get<std::string>();
-                    } else if (result.contains("data")) {
-                        oss << " data=" << result["data"].dump();
-                    } else {
-                        oss << " result=" << result.dump();
-                    }
-                } else if (result.is_string()) {
+                if (result.is_string()) {
                     oss << " result=" << result.get<std::string>();
                 } else {
                     oss << " result=" << result.dump();
@@ -370,11 +764,83 @@ inline std::string buildCompactTrajectoryBody(const nlohmann::json& trajectory_j
                 oss << " error=" << step["error"].get<std::string>();
             }
             oss << "\n";
+            ++other_count;
         }
     }
-    std::string body = oss.str();
-    if (budget_chars > 0 && body.size() > budget_chars) {
-        body = body.substr(body.size() - budget_chars);
+    if (other_count == 0)
+        return {};
+    return oss.str();
+}
+
+inline std::string joinProtectedBody(const std::string& retrieved, const std::string& delivered,
+                                     const std::string& conclusions, const std::string& other) {
+    std::string body = retrieved + delivered + conclusions;
+    if (!other.empty())
+        body += other;
+    return body;
+}
+
+} // namespace packing_detail
+
+/**
+ * Compact in-episode body for the assessor.
+ * Protects retrieved evidence, delivered-evidence refs, and provisional
+ * conclusions inside the existing character budget. Unused allocation is
+ * redistributed. Truncation and omission are explicit and UTF-8 safe.
+ */
+inline std::string buildCompactTrajectoryBody(const nlohmann::json& trajectory_json,
+                                              std::size_t budget_chars = kDefaultPromptBodyChars) {
+    using namespace packing_detail;
+    const std::string retrieved = buildRetrievedSection(trajectory_json);
+    const std::string delivered = buildDeliveredSection(trajectory_json);
+    const std::string conclusions = buildConclusionSection(trajectory_json);
+    const std::string other = buildOtherSection(trajectory_json);
+    const std::string full = joinProtectedBody(retrieved, delivered, conclusions, other);
+
+    if (budget_chars == 0 || full.size() <= budget_chars) {
+        return full;
+    }
+
+    const std::vector<std::size_t> demand = {retrieved.size(), delivered.size(),
+                                             conclusions.size()};
+    const std::vector<const char*> names = {"retrieved_context", "delivered_evidence",
+                                            "prior_conclusions"};
+
+    std::size_t floor_sum = 0;
+    for (std::size_t i = 0; i < demand.size(); ++i) {
+        floor_sum += std::min(demand[i], omittedMarker(names[i]).size());
+    }
+    if (floor_sum > budget_chars) {
+        return Utf8::truncatePrefix(overflowMarker(budget_chars), budget_chars);
+    }
+
+    const auto alloc = waterfillAllocations(demand, names, budget_chars);
+    std::size_t alloc_sum = 0;
+    for (auto a : alloc)
+        alloc_sum += a;
+    if (alloc_sum == 0) {
+        return Utf8::truncatePrefix(overflowMarker(budget_chars), budget_chars);
+    }
+
+    std::string body;
+    body += fitRetrievedSection(retrieved, trajectory_json, alloc[0]);
+    body += fitSection(delivered, alloc[1], names[1]);
+    body += fitSection(conclusions, alloc[2], names[2]);
+
+    if (!other.empty() && body.size() < budget_chars) {
+        const std::size_t leftover = budget_chars - body.size();
+        if (other.size() <= leftover) {
+            body += other;
+        } else {
+            const std::string mark = omittedMarker("other_episode_steps");
+            if (mark.size() <= leftover) {
+                body += mark;
+            }
+        }
+    }
+
+    if (body.size() > budget_chars) {
+        body = Utf8::truncatePrefix(body, budget_chars);
     }
     return body;
 }

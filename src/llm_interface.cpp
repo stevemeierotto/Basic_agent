@@ -717,6 +717,10 @@ Thoth::GenerationOutcome LLMInterface::generateCall(
     }
     outcome.finish_reason = detailed.finish_reason;
     outcome.elapsed_ms = detailed.elapsed_ms;
+    // Assessment completions are captured after inference so the pre-call prompt
+    // line keeps its existing schema. Non-assessment types remain prompt-only.
+    Thoth::ExperimentalPromptCapture::maybeCaptureCompletedResponse(
+        prompt, outcome, use_chat ? "chat" : "completions");
     return outcome;
 }
 
