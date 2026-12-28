@@ -118,6 +118,12 @@ public:
      */
     bool enable_mid_episode_reasoning_checkpoint = false;
     /**
+     * Bounded in-plan information-gap recovery after an explicitly unresolved
+     * assessment (default OFF). Env: THOTH_IN_PLAN_INFORMATION_GAP_RECOVERY=1.
+     * Independent of the observational mid-episode checkpoint and Slice C.
+     */
+    bool enable_in_plan_information_gap_recovery = false;
+    /**
      * EGAR Stage 3.2: provisional methodology extraction after skeleton capture
      * (default OFF). Env: THOTH_METHODOLOGY_EXTRACTION=1.
      * Does not promote, inject, or enable production reuse.

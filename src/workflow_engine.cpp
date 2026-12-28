@@ -862,7 +862,8 @@ std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorStep
                                   std::size_t maxChars,
                                   bool* truncatedOut,
                                   std::vector<std::string>* includedContentSha256Out,
-                                  nlohmann::json* includedEvidenceOut) {
+                                  nlohmann::json* includedEvidenceOut,
+                                  const std::string& recoveryFirstStepId = {}) {
     if (truncatedOut) {
         *truncatedOut = false;
     }
@@ -872,12 +873,26 @@ std::string buildRetrievedContext(const std::vector<PriorStepContext>& priorStep
     if (includedEvidenceOut) {
         *includedEvidenceOut = nlohmann::json::array();
     }
-    std::ostringstream oss;
-    std::size_t used = 0;
+    std::vector<const PriorStepContext*> ordered;
+    ordered.reserve(priorSteps.size());
+    const PriorStepContext* recoveryPrior = nullptr;
     for (const auto& prior : priorSteps) {
         if (static_cast<StepType>(prior.step_type) != StepType::RETRIEVAL) {
             continue;
         }
+        if (!recoveryFirstStepId.empty() && prior.step_id == recoveryFirstStepId) {
+            recoveryPrior = &prior;
+            continue;
+        }
+        ordered.push_back(&prior);
+    }
+    if (recoveryPrior) {
+        ordered.insert(ordered.begin(), recoveryPrior);
+    }
+    std::ostringstream oss;
+    std::size_t used = 0;
+    for (const PriorStepContext* priorPtr : ordered) {
+        const auto& prior = *priorPtr;
         if (!prior.result.contains("data") || !prior.result["data"].is_object()) {
             continue;
         }
@@ -964,8 +979,16 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     }
     bool truncated = false;
     // Evidence budget unchanged: never shrink retrieved context to make room for experience.
+    std::string recoveryFirstStepId;
+    if (!context.information_gap_recovery_retrieval_step_id.empty()
+        && std::find(step.depends_on.begin(), step.depends_on.end(),
+                     context.information_gap_recovery_retrieval_step_id)
+               != step.depends_on.end()) {
+        recoveryFirstStepId = context.information_gap_recovery_retrieval_step_id;
+    }
     const std::string retrieved = buildRetrievedContext(
-        context.prior_steps, maxContext, &truncated, includedContentSha256Out, includedEvidenceOut);
+        context.prior_steps, maxContext, &truncated, includedContentSha256Out, includedEvidenceOut,
+        recoveryFirstStepId);
     if (contextTruncatedOut) {
         *contextTruncatedOut = truncated;
     }

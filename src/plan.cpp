@@ -186,6 +186,18 @@ nlohmann::json Plan::to_json() const {
     if (intent_scaffold_present) {
         j["intent_scaffold"] = intent_scaffold;
     }
+    if (information_gap_recovery_count > 0
+        || !information_gap_recovery_query.empty()
+        || !information_gap_assess_step_id.empty()
+        || !information_gap_recovery_retrieval_step_id.empty()
+        || !information_gap_recovery_llm_step_id.empty()) {
+        j["information_gap_recovery_count"] = information_gap_recovery_count;
+        j["information_gap_recovery_query"] = information_gap_recovery_query;
+        j["information_gap_assess_step_id"] = information_gap_assess_step_id;
+        j["information_gap_recovery_retrieval_step_id"] =
+            information_gap_recovery_retrieval_step_id;
+        j["information_gap_recovery_llm_step_id"] = information_gap_recovery_llm_step_id;
+    }
     return j;
 }
 
@@ -288,6 +300,30 @@ Plan Plan::from_json(const nlohmann::json& j) {
     if (j.contains("intent_scaffold") && j["intent_scaffold"].is_object()) {
         plan.intent_scaffold_present = true;
         plan.intent_scaffold = j["intent_scaffold"];
+    }
+    if (j.contains("information_gap_recovery_count")
+        && j["information_gap_recovery_count"].is_number_integer()) {
+        plan.information_gap_recovery_count = j["information_gap_recovery_count"].get<int>();
+    }
+    if (j.contains("information_gap_recovery_query")
+        && j["information_gap_recovery_query"].is_string()) {
+        plan.information_gap_recovery_query =
+            j["information_gap_recovery_query"].get<std::string>();
+    }
+    if (j.contains("information_gap_assess_step_id")
+        && j["information_gap_assess_step_id"].is_string()) {
+        plan.information_gap_assess_step_id =
+            j["information_gap_assess_step_id"].get<std::string>();
+    }
+    if (j.contains("information_gap_recovery_retrieval_step_id")
+        && j["information_gap_recovery_retrieval_step_id"].is_string()) {
+        plan.information_gap_recovery_retrieval_step_id =
+            j["information_gap_recovery_retrieval_step_id"].get<std::string>();
+    }
+    if (j.contains("information_gap_recovery_llm_step_id")
+        && j["information_gap_recovery_llm_step_id"].is_string()) {
+        plan.information_gap_recovery_llm_step_id =
+            j["information_gap_recovery_llm_step_id"].get<std::string>();
     }
     return plan;
 }

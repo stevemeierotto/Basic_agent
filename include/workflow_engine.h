@@ -85,6 +85,11 @@ struct StepExecutionContext {
     const E2EvalConfig* e2_eval_config = nullptr;
     /** Resolved evidence directory for one fixed-evidence goal. Empty for production retrieval. */
     std::vector<std::string> fixed_evidence_roots;
+    /**
+     * When nonempty, LLM consumers that depend on this recovery retrieval pack
+     * those chunks first. Empty on ordinary plans; packing stays plan-order.
+     */
+    std::string information_gap_recovery_retrieval_step_id;
 };
 
 /**

@@ -197,6 +197,7 @@ protected:
     friend struct ExecutiveControllerSliceBTestAccess;
     friend struct ExecutiveControllerSliceCTestAccess;
     friend struct ExecutiveControllerMidEpisodeTestAccess;
+    friend struct ExecutiveControllerInformationGapTestAccess;
     std::string state_to_name(ControllerState state) const;
     void transition_to_unlocked(ControllerState new_state);
 
@@ -341,6 +342,19 @@ protected:
     void maybe_run_mid_episode_reasoning_checkpoint(std::unique_lock<std::mutex>& lock,
                                                     const PlanStep& completed_llm_step);
     void attach_mid_episode_progress_brief_unlocked(StepExecutionContext& ctx) const;
+    bool information_gap_recovery_enabled_unlocked() const;
+    bool information_gap_quiescent_unlocked() const;
+    bool information_gap_consideration_pending_unlocked() const;
+    /**
+     * Assess / authorize / append-only recover when quiescent. Caller holds
+     * mutex_ on entry and exit; may unlock around generateCall. Returns true
+     * when a recovery mutation was durably persisted.
+     */
+    bool maybe_run_information_gap_recovery(std::unique_lock<std::mutex>& lock,
+                                            nlohmann::json* revised_meta);
+    bool apply_information_gap_recovery_unlocked(const std::string& assess_step_id,
+                                                 const std::string& requirement_query,
+                                                 nlohmann::json* revised_meta);
     /** Shared ABORTED transition used by abort() and the budget gate. */
     bool begin_abort_unlocked(const std::string& reason);
     nlohmann::json goal_cognitive_metrics_payload_unlocked(const std::string& outcome,
@@ -456,6 +470,8 @@ protected:
     std::vector<std::future<StepResult>> prefetch_futures_;
     std::vector<std::string> prefetch_step_ids_;
     int retrieval_prefetch_hits_ = 0;
+    /** Live-run latch after a recovery persist failure; resume may retry. */
+    bool information_gap_persist_blocked_ = false;
 
     // GRAG embeddings
     std::vector<float> goal_embedding_;    // G

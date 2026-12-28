@@ -81,6 +81,11 @@ Config::Config()
             (std::string(midEp) == "1" || std::string(midEp) == "true"
              || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
     }
+    if (const char* gapRec = std::getenv("THOTH_IN_PLAN_INFORMATION_GAP_RECOVERY")) {
+        enable_in_plan_information_gap_recovery =
+            (std::string(gapRec) == "1" || std::string(gapRec) == "true"
+             || std::string(gapRec) == "TRUE" || std::string(gapRec) == "on");
+    }
     if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
         enable_methodology_extraction =
             (std::string(methodExtract) == "1" || std::string(methodExtract) == "true" ||
@@ -134,6 +139,11 @@ void Config::applyEnvironmentOverrides() {
         enable_mid_episode_reasoning_checkpoint =
             (std::string(midEp) == "1" || std::string(midEp) == "true"
              || std::string(midEp) == "TRUE" || std::string(midEp) == "on");
+    }
+    if (const char* gapRec = std::getenv("THOTH_IN_PLAN_INFORMATION_GAP_RECOVERY")) {
+        enable_in_plan_information_gap_recovery =
+            (std::string(gapRec) == "1" || std::string(gapRec) == "true"
+             || std::string(gapRec) == "TRUE" || std::string(gapRec) == "on");
     }
     if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
         enable_methodology_extraction =
@@ -232,6 +242,9 @@ bool Config::loadFromJson(const std::string& path) {
     if (j.contains("enable_mid_episode_reasoning_checkpoint")) {
         enable_mid_episode_reasoning_checkpoint = j["enable_mid_episode_reasoning_checkpoint"];
     }
+    if (j.contains("enable_in_plan_information_gap_recovery")) {
+        enable_in_plan_information_gap_recovery = j["enable_in_plan_information_gap_recovery"];
+    }
     if (j.contains("enable_methodology_extraction")) {
         enable_methodology_extraction = j["enable_methodology_extraction"];
     }
@@ -323,6 +336,7 @@ bool Config::saveToJson(const std::string& path) const {
     j["goal_wall_clock_budget_ms"] = goal_wall_clock_budget_ms;
     j["enable_assessment_guided_continuation"] = enable_assessment_guided_continuation;
     j["enable_mid_episode_reasoning_checkpoint"] = enable_mid_episode_reasoning_checkpoint;
+    j["enable_in_plan_information_gap_recovery"] = enable_in_plan_information_gap_recovery;
     j["enable_methodology_extraction"] = enable_methodology_extraction;
     j["max_mid_episode_assessment_attempts"] = max_mid_episode_assessment_attempts;
     j["mid_episode_assessment_delivery_chars"] = mid_episode_assessment_delivery_chars;

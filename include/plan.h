@@ -168,6 +168,15 @@ struct Plan {
      */
     bool intent_scaffold_present = false;
     nlohmann::json intent_scaffold = nlohmann::json::object();
+    /**
+     * In-plan information-gap recovery (default-OFF feature). Absent on legacy
+     * rows. Count is bounded to 1 per plan attempt; successor plans start at 0.
+     */
+    int information_gap_recovery_count = 0;
+    std::string information_gap_recovery_query;
+    std::string information_gap_assess_step_id;
+    std::string information_gap_recovery_retrieval_step_id;
+    std::string information_gap_recovery_llm_step_id;
 
     nlohmann::json to_json() const;
     /** Planner-boundary view: root `plan` array and string `step_type`. Not the stored plan. */
