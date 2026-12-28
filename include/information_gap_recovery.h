@@ -35,8 +35,7 @@ inline constexpr const char* kProvenanceKind = "in_plan_information_gap_recovery
 inline constexpr const char* kPayloadMarker = "information_gap_recovery";
 inline constexpr int kSchemaVersion = 1;
 inline constexpr int kMaxRecoveriesPerPlan = 1;
-inline constexpr std::size_t kMaxRequirementChars =
-    Thoth::PredecessorLineage::kMaxUnresolvedChars;
+inline constexpr std::size_t kMaxRequirementChars = Thoth::PredecessorLineage::kMaxUnresolvedChars;
 inline constexpr std::size_t kMaxRetainedRecords = 8;
 
 inline std::string boundRequirement(const std::string& unresolved) {
@@ -76,8 +75,8 @@ inline Authorization authorize(const MidEpisodeAssessment::ParsedCheckpoint& par
     }
     if (parsed.goal_accomplished != "no") {
         out.skip_reason = parsed.goal_accomplished == "unclear"
-            ? "ambiguous_goal_accomplished"
-            : "goal_accomplished_not_unresolved";
+                              ? "ambiguous_goal_accomplished"
+                              : "goal_accomplished_not_unresolved";
         return out;
     }
     if (MidEpisodeAssessment::trimCopy(parsed.unresolved).empty()) {
@@ -85,9 +84,8 @@ inline Authorization authorize(const MidEpisodeAssessment::ParsedCheckpoint& par
         return out;
     }
     if (parsed.next_capability != "retrieval") {
-        out.skip_reason = parsed.next_capability.empty()
-            ? "missing_retrieval_capability"
-            : "non_retrieval_capability";
+        out.skip_reason = parsed.next_capability.empty() ? "missing_retrieval_capability"
+                                                         : "non_retrieval_capability";
         return out;
     }
     out.requirement_query = boundRequirement(parsed.unresolved);
@@ -135,8 +133,10 @@ inline void ensureEnvelope(nlohmann::json& capture) {
         return;
     }
     auto& env = capture[kEnvelopeKey];
-    if (!env.contains("schema_version")) env["schema_version"] = kSchemaVersion;
-    if (!env.contains("kind")) env["kind"] = kProvenanceKind;
+    if (!env.contains("schema_version"))
+        env["schema_version"] = kSchemaVersion;
+    if (!env.contains("kind"))
+        env["kind"] = kProvenanceKind;
     if (!env.contains("attempts") || !env["attempts"].is_number_integer()) {
         env["attempts"] = 0;
     }
@@ -154,7 +154,8 @@ inline nlohmann::json& envelope(nlohmann::json& capture) {
 }
 
 inline const nlohmann::json* envelopeIfPresent(const nlohmann::json& capture) {
-    if (!capture.is_object()) return nullptr;
+    if (!capture.is_object())
+        return nullptr;
     if (!capture.contains(kEnvelopeKey) || !capture[kEnvelopeKey].is_object()) {
         return nullptr;
     }
@@ -163,52 +164,64 @@ inline const nlohmann::json* envelopeIfPresent(const nlohmann::json& capture) {
 
 inline int attemptCount(const nlohmann::json& capture) {
     const auto* env = envelopeIfPresent(capture);
-    if (!env) return 0;
+    if (!env)
+        return 0;
     return env->value("attempts", 0);
 }
 
 inline bool beginAttempt(nlohmann::json& capture, int max_attempts, int* attempt_index_out) {
-    if (max_attempts <= 0) return false;
+    if (max_attempts <= 0)
+        return false;
     auto& env = envelope(capture);
     const int prior = env.value("attempts", 0);
-    if (prior >= max_attempts) return false;
+    if (prior >= max_attempts)
+        return false;
     const int next = prior + 1;
     env["attempts"] = next;
-    if (attempt_index_out) *attempt_index_out = next;
+    if (attempt_index_out)
+        *attempt_index_out = next;
     return true;
 }
 
 inline bool isConsidered(const nlohmann::json& capture, const std::string& step_id) {
-    if (step_id.empty()) return false;
+    if (step_id.empty())
+        return false;
     const auto* env = envelopeIfPresent(capture);
-    if (!env || !env->contains("considered_step_ids")
-        || !(*env)["considered_step_ids"].is_array()) {
+    if (!env || !env->contains("considered_step_ids") ||
+        !(*env)["considered_step_ids"].is_array()) {
         return false;
     }
     for (const auto& id : (*env)["considered_step_ids"]) {
-        if (id.is_string() && id.get<std::string>() == step_id) return true;
+        if (id.is_string() && id.get<std::string>() == step_id)
+            return true;
     }
     return false;
 }
 
 inline void markConsidered(nlohmann::json& capture, const std::string& step_id) {
-    if (step_id.empty()) return;
-    if (isConsidered(capture, step_id)) return;
+    if (step_id.empty())
+        return;
+    if (isConsidered(capture, step_id))
+        return;
     envelope(capture)["considered_step_ids"].push_back(step_id);
 }
 
 inline const nlohmann::json* acceptedRecordForStep(const nlohmann::json& capture,
                                                    const std::string& after_step_id) {
-    if (after_step_id.empty()) return nullptr;
+    if (after_step_id.empty())
+        return nullptr;
     const auto* env = envelopeIfPresent(capture);
     if (!env || !env->contains("records") || !(*env)["records"].is_array()) {
         return nullptr;
     }
     const auto& records = (*env)["records"];
     for (auto it = records.rbegin(); it != records.rend(); ++it) {
-        if (!it->is_object()) continue;
-        if (it->value("status", "") != "accepted") continue;
-        if (it->value("after_step_id", "") == after_step_id) return &(*it);
+        if (!it->is_object())
+            continue;
+        if (it->value("status", "") != "accepted")
+            continue;
+        if (it->value("after_step_id", "") == after_step_id)
+            return &(*it);
     }
     return nullptr;
 }
@@ -246,23 +259,27 @@ inline void appendAcceptedRecord(nlohmann::json& capture, nlohmann::json record)
 
 inline bool planHasStepId(const Plan& plan, const std::string& step_id) {
     for (const auto& step : plan.steps) {
-        if (step.step_id == step_id) return true;
+        if (step.step_id == step_id)
+            return true;
     }
     return false;
 }
 
 inline bool queryRepeatsExistingRetrieval(const Plan& plan, const std::string& query) {
     for (const auto& step : plan.steps) {
-        if (step.type != StepType::RETRIEVAL) continue;
+        if (step.type != StepType::RETRIEVAL)
+            continue;
         std::string existing;
         if (step.payload.is_object()) {
             existing = step.payload.value("query", "");
         }
-        if (existing.empty()) existing = step.description;
-        if (queriesRepeat(existing, query)) return true;
+        if (existing.empty())
+            existing = step.description;
+        if (queriesRepeat(existing, query))
+            return true;
     }
-    if (!plan.information_gap_recovery_query.empty()
-        && queriesRepeat(plan.information_gap_recovery_query, query)) {
+    if (!plan.information_gap_recovery_query.empty() &&
+        queriesRepeat(plan.information_gap_recovery_query, query)) {
         return true;
     }
     return false;
@@ -281,7 +298,8 @@ inline bool uniqueIdsKnownDepsAcyclic(const Plan& plan, std::string* reason) {
     std::unordered_set<std::string> ids;
     for (const auto& step : plan.steps) {
         if (step.step_id.empty() || !ids.insert(step.step_id).second) {
-            if (reason) *reason = "duplicate_or_empty_step_id";
+            if (reason)
+                *reason = "duplicate_or_empty_step_id";
             return false;
         }
     }
@@ -289,7 +307,8 @@ inline bool uniqueIdsKnownDepsAcyclic(const Plan& plan, std::string* reason) {
     for (const auto& step : plan.steps) {
         for (const auto& dep : step.depends_on) {
             if (!ids.count(dep)) {
-                if (reason) *reason = "unknown_dependency";
+                if (reason)
+                    *reason = "unknown_dependency";
                 return false;
             }
         }
@@ -298,10 +317,13 @@ inline bool uniqueIdsKnownDepsAcyclic(const Plan& plan, std::string* reason) {
     std::unordered_set<std::string> visiting;
     std::unordered_set<std::string> visited;
     std::function<bool(const std::string&)> dfs = [&](const std::string& id) {
-        if (visited.count(id)) return true;
-        if (!visiting.insert(id).second) return false;
+        if (visited.count(id))
+            return true;
+        if (!visiting.insert(id).second)
+            return false;
         for (const auto& dep : deps[id]) {
-            if (!dfs(dep)) return false;
+            if (!dfs(dep))
+                return false;
         }
         visiting.erase(id);
         visited.insert(id);
@@ -309,7 +331,8 @@ inline bool uniqueIdsKnownDepsAcyclic(const Plan& plan, std::string* reason) {
     };
     for (const auto& step : plan.steps) {
         if (!dfs(step.step_id)) {
-            if (reason) *reason = "dependency_cycle";
+            if (reason)
+                *reason = "dependency_cycle";
             return false;
         }
     }
@@ -317,16 +340,17 @@ inline bool uniqueIdsKnownDepsAcyclic(const Plan& plan, std::string* reason) {
 }
 
 inline bool firstRetrievalIntact(const Plan& plan, std::string* reason) {
-    const auto firstNonTool = std::find_if(plan.steps.begin(), plan.steps.end(),
-                                           [](const PlanStep& s) {
-                                               return s.type != StepType::TOOL;
-                                           });
+    const auto firstNonTool =
+        std::find_if(plan.steps.begin(), plan.steps.end(),
+                     [](const PlanStep& s) { return s.type != StepType::TOOL; });
     if (firstNonTool == plan.steps.end() || firstNonTool->type != StepType::RETRIEVAL) {
-        if (reason) *reason = "first_executable_not_retrieval";
+        if (reason)
+            *reason = "first_executable_not_retrieval";
         return false;
     }
     if (!firstNonTool->depends_on.empty()) {
-        if (reason) *reason = "first_retrieval_depends_on";
+        if (reason)
+            *reason = "first_retrieval_depends_on";
         return false;
     }
     return true;
@@ -342,10 +366,12 @@ struct MutationResult {
 };
 
 inline std::string uniqueStepId(const Plan& plan, const std::string& base) {
-    if (!planHasStepId(plan, base)) return base;
+    if (!planHasStepId(plan, base))
+        return base;
     for (int i = 2; i < 100; ++i) {
         const std::string candidate = base + "-" + std::to_string(i);
-        if (!planHasStepId(plan, candidate)) return candidate;
+        if (!planHasStepId(plan, candidate))
+            return candidate;
     }
     return base + "-x";
 }
@@ -355,8 +381,7 @@ inline std::string uniqueStepId(const Plan& plan, const std::string& base) {
  * results. Pending LLM consumers are rewired onto the recovery retrieval.
  * A recovery LLM is appended only when no pending LLM remains.
  */
-inline MutationResult applyAppendOnlyRecovery(Plan& plan,
-                                              const std::string& assess_step_id,
+inline MutationResult applyAppendOnlyRecovery(Plan& plan, const std::string& assess_step_id,
                                               const std::string& requirement_query) {
     MutationResult out;
     if (plan.information_gap_recovery_count >= kMaxRecoveriesPerPlan) {
@@ -398,8 +423,8 @@ inline MutationResult applyAppendOnlyRecovery(Plan& plan,
         if (step.type != StepType::LLM || step.status != StepStatus::PENDING) {
             continue;
         }
-        if (std::find(step.depends_on.begin(), step.depends_on.end(), retrieval.step_id)
-            == step.depends_on.end()) {
+        if (std::find(step.depends_on.begin(), step.depends_on.end(), retrieval.step_id) ==
+            step.depends_on.end()) {
             step.depends_on.push_back(retrieval.step_id);
             out.rewired_llm_step_ids.push_back(step.step_id);
         }
@@ -408,8 +433,7 @@ inline MutationResult applyAppendOnlyRecovery(Plan& plan,
     if (!hasPendingLlm(mutated)) {
         PlanStep llm;
         llm.step_id = uniqueStepId(mutated, "igap-llm-" + assess_step_id);
-        llm.description =
-            "Reconsider the goal using newly retrieved information-gap evidence.";
+        llm.description = "Reconsider the goal using newly retrieved information-gap evidence.";
         llm.type = StepType::LLM;
         llm.payload = nlohmann::json::object();
         llm.status = StepStatus::PENDING;
@@ -428,8 +452,7 @@ inline MutationResult applyAppendOnlyRecovery(Plan& plan,
     }
 
     std::string reason;
-    if (!firstRetrievalIntact(mutated, &reason)
-        || !uniqueIdsKnownDepsAcyclic(mutated, &reason)) {
+    if (!firstRetrievalIntact(mutated, &reason) || !uniqueIdsKnownDepsAcyclic(mutated, &reason)) {
         out.skip_reason = reason.empty() ? "dependency_integrity" : reason;
         return out;
     }
@@ -446,10 +469,10 @@ inline MutationResult applyAppendOnlyRecovery(Plan& plan,
 
 inline bool isRecoveryRetrievalConsumer(const PlanStep& step,
                                         const std::string& recovery_retrieval_step_id) {
-    if (recovery_retrieval_step_id.empty()) return false;
-    return std::find(step.depends_on.begin(), step.depends_on.end(),
-                     recovery_retrieval_step_id)
-           != step.depends_on.end();
+    if (recovery_retrieval_step_id.empty())
+        return false;
+    return std::find(step.depends_on.begin(), step.depends_on.end(), recovery_retrieval_step_id) !=
+           step.depends_on.end();
 }
 
 inline void collectRetrievalContentHashes(const PlanStep& step,
@@ -457,8 +480,8 @@ inline void collectRetrievalContentHashes(const PlanStep& step,
     if (step.type != StepType::RETRIEVAL || step.status != StepStatus::SUCCESS) {
         return;
     }
-    if (!step.result.is_object() || !step.result.contains("data")
-        || !step.result["data"].is_object()) {
+    if (!step.result.is_object() || !step.result.contains("data") ||
+        !step.result["data"].is_object()) {
         return;
     }
     const auto& data = step.result["data"];
@@ -466,9 +489,11 @@ inline void collectRetrievalContentHashes(const PlanStep& step,
         return;
     }
     for (const auto& chunk : data["chunks"]) {
-        if (!chunk.is_object()) continue;
+        if (!chunk.is_object())
+            continue;
         const std::string content = chunk.value("content", "");
-        if (content.empty()) continue;
+        if (content.empty())
+            continue;
         out.insert(Thoth::sha256Hex(content));
     }
 }
@@ -479,7 +504,8 @@ inline void collectRetrievalContentHashes(const PlanStep& step,
  */
 inline bool recoveryRetrievalAddsNewContent(const Plan& plan) {
     const std::string recovery_id = plan.information_gap_recovery_retrieval_step_id;
-    if (recovery_id.empty()) return false;
+    if (recovery_id.empty())
+        return false;
     std::unordered_set<std::string> prior;
     std::unordered_set<std::string> recovered;
     for (const auto& step : plan.steps) {
@@ -490,17 +516,19 @@ inline bool recoveryRetrievalAddsNewContent(const Plan& plan) {
         }
     }
     for (const auto& hash : recovered) {
-        if (!prior.count(hash)) return true;
+        if (!prior.count(hash))
+            return true;
     }
     return false;
 }
 
 inline bool recoveryAddedNewContentRecordedFalse(const nlohmann::json& capture) {
     const auto* env = envelopeIfPresent(capture);
-    if (!env || !env->contains("recovery_added_new_content")) return false;
-    return (*env)["recovery_added_new_content"].is_boolean()
-           && !(*env)["recovery_added_new_content"].get<bool>();
+    if (!env || !env->contains("recovery_added_new_content"))
+        return false;
+    return (*env)["recovery_added_new_content"].is_boolean() &&
+           !(*env)["recovery_added_new_content"].get<bool>();
 }
 
-}  // namespace InformationGapRecovery
-}  // namespace Thoth
+} // namespace InformationGapRecovery
+} // namespace Thoth

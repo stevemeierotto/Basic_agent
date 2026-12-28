@@ -83,8 +83,8 @@ Config::Config()
     }
     if (const char* gapRec = std::getenv("THOTH_IN_PLAN_INFORMATION_GAP_RECOVERY")) {
         enable_in_plan_information_gap_recovery =
-            (std::string(gapRec) == "1" || std::string(gapRec) == "true"
-             || std::string(gapRec) == "TRUE" || std::string(gapRec) == "on");
+            (std::string(gapRec) == "1" || std::string(gapRec) == "true" ||
+             std::string(gapRec) == "TRUE" || std::string(gapRec) == "on");
     }
     if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
         enable_methodology_extraction =
@@ -142,8 +142,8 @@ void Config::applyEnvironmentOverrides() {
     }
     if (const char* gapRec = std::getenv("THOTH_IN_PLAN_INFORMATION_GAP_RECOVERY")) {
         enable_in_plan_information_gap_recovery =
-            (std::string(gapRec) == "1" || std::string(gapRec) == "true"
-             || std::string(gapRec) == "TRUE" || std::string(gapRec) == "on");
+            (std::string(gapRec) == "1" || std::string(gapRec) == "true" ||
+             std::string(gapRec) == "TRUE" || std::string(gapRec) == "on");
     }
     if (const char* methodExtract = std::getenv("THOTH_METHODOLOGY_EXTRACTION")) {
         enable_methodology_extraction =

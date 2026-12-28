@@ -980,15 +980,14 @@ std::string buildLLMSynthesisPrompt(const PlanStep& step,
     bool truncated = false;
     // Evidence budget unchanged: never shrink retrieved context to make room for experience.
     std::string recoveryFirstStepId;
-    if (!context.information_gap_recovery_retrieval_step_id.empty()
-        && std::find(step.depends_on.begin(), step.depends_on.end(),
-                     context.information_gap_recovery_retrieval_step_id)
-               != step.depends_on.end()) {
+    if (!context.information_gap_recovery_retrieval_step_id.empty() &&
+        std::find(step.depends_on.begin(), step.depends_on.end(),
+                  context.information_gap_recovery_retrieval_step_id) != step.depends_on.end()) {
         recoveryFirstStepId = context.information_gap_recovery_retrieval_step_id;
     }
-    const std::string retrieved = buildRetrievedContext(
-        context.prior_steps, maxContext, &truncated, includedContentSha256Out, includedEvidenceOut,
-        recoveryFirstStepId);
+    const std::string retrieved =
+        buildRetrievedContext(context.prior_steps, maxContext, &truncated, includedContentSha256Out,
+                              includedEvidenceOut, recoveryFirstStepId);
     if (contextTruncatedOut) {
         *contextTruncatedOut = truncated;
     }

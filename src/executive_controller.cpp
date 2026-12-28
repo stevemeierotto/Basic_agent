@@ -1539,16 +1539,14 @@ void ExecutiveController::decide_transition() {
             return;
         }
 
-        if (information_gap_recovery_enabled_unlocked()
-            && information_gap_consideration_pending_unlocked()) {
+        if (information_gap_recovery_enabled_unlocked() &&
+            information_gap_consideration_pending_unlocked()) {
             if (!information_gap_quiescent_unlocked()) {
                 return;
             }
             nlohmann::json revised_meta = nlohmann::json::object();
-            const bool revised =
-                maybe_run_information_gap_recovery(lock, &revised_meta);
-            if (state_ == ControllerState::COMPLETED ||
-                state_ == ControllerState::FAILED ||
+            const bool revised = maybe_run_information_gap_recovery(lock, &revised_meta);
+            if (state_ == ControllerState::COMPLETED || state_ == ControllerState::FAILED ||
                 state_ == ControllerState::ABORTED) {
                 return;
             }
@@ -1959,20 +1957,18 @@ void ExecutiveController::handle_step_completion(const Thoth::StepResult& result
                 }
                 active_sets_.push_back(captured.set);
             }
-            if (information_gap_recovery_enabled_unlocked()
-                && !current_plan_.information_gap_recovery_retrieval_step_id.empty()
-                && step.step_id
-                       == current_plan_.information_gap_recovery_retrieval_step_id) {
-                if (!current_trajectory_.capture_present
-                    || !current_trajectory_.capture.is_object()) {
+            if (information_gap_recovery_enabled_unlocked() &&
+                !current_plan_.information_gap_recovery_retrieval_step_id.empty() &&
+                step.step_id == current_plan_.information_gap_recovery_retrieval_step_id) {
+                if (!current_trajectory_.capture_present ||
+                    !current_trajectory_.capture.is_object()) {
                     current_trajectory_.capture = nlohmann::json::object();
                     current_trajectory_.capture_present = true;
                 }
                 const bool added =
-                    Thoth::InformationGapRecovery::recoveryRetrievalAddsNewContent(
-                        current_plan_);
-                Thoth::InformationGapRecovery::envelope(current_trajectory_.capture)
-                    ["recovery_added_new_content"] = added;
+                    Thoth::InformationGapRecovery::recoveryRetrievalAddsNewContent(current_plan_);
+                Thoth::InformationGapRecovery::envelope(
+                    current_trajectory_.capture)["recovery_added_new_content"] = added;
             }
         }
 
@@ -2779,19 +2775,21 @@ bool ExecutiveController::information_gap_quiescent_unlocked() const {
 }
 
 bool ExecutiveController::information_gap_consideration_pending_unlocked() const {
-    if (!information_gap_recovery_enabled_unlocked()) return false;
-    if (information_gap_persist_blocked_) return false;
-    if (current_plan_.information_gap_recovery_count
-        >= Thoth::InformationGapRecovery::kMaxRecoveriesPerPlan) {
+    if (!information_gap_recovery_enabled_unlocked())
+        return false;
+    if (information_gap_persist_blocked_)
+        return false;
+    if (current_plan_.information_gap_recovery_count >=
+        Thoth::InformationGapRecovery::kMaxRecoveriesPerPlan) {
         return false;
     }
-    if (!current_plan_.information_gap_recovery_retrieval_step_id.empty()
-        && findStepById_unlocked(current_plan_.information_gap_recovery_retrieval_step_id)) {
+    if (!current_plan_.information_gap_recovery_retrieval_step_id.empty() &&
+        findStepById_unlocked(current_plan_.information_gap_recovery_retrieval_step_id)) {
         return false;
     }
-    if (current_trajectory_.capture_present
-        && Thoth::InformationGapRecovery::recoveryAddedNewContentRecordedFalse(
-               current_trajectory_.capture)) {
+    if (current_trajectory_.capture_present &&
+        Thoth::InformationGapRecovery::recoveryAddedNewContentRecordedFalse(
+            current_trajectory_.capture)) {
         return false;
     }
     const nlohmann::json* capture =
@@ -2807,20 +2805,19 @@ bool ExecutiveController::information_gap_consideration_pending_unlocked() const
         }
     }
     if (capture) {
-        const nlohmann::json* rec =
-            Thoth::InformationGapRecovery::latestAccepted(*capture);
+        const nlohmann::json* rec = Thoth::InformationGapRecovery::latestAccepted(*capture);
         if (rec) {
             const auto parsed = Thoth::InformationGapRecovery::parsedFromRecord(*rec);
             const auto auth = Thoth::InformationGapRecovery::authorize(parsed);
-            if (auth.authorized) return true;
+            if (auth.authorized)
+                return true;
         }
     }
     return false;
 }
 
 bool ExecutiveController::apply_information_gap_recovery_unlocked(
-    const std::string& assess_step_id,
-    const std::string& requirement_query,
+    const std::string& assess_step_id, const std::string& requirement_query,
     nlohmann::json* revised_meta) {
     const Plan plan_before = current_plan_;
     const Trajectory traj_before = current_trajectory_;
@@ -2853,27 +2850,33 @@ bool ExecutiveController::apply_information_gap_recovery_unlocked(
     return true;
 }
 
-bool ExecutiveController::maybe_run_information_gap_recovery(
-    std::unique_lock<std::mutex>& lock,
-    nlohmann::json* revised_meta) {
-    if (!lock.owns_lock()) return false;
-    if (!information_gap_recovery_enabled_unlocked()) return false;
-    if (!llm_interface_) return false;
-    if (stop_requested_.load()) return false;
-    if (information_gap_persist_blocked_) return false;
-    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
-        || state_ == ControllerState::COMPLETED) {
+bool ExecutiveController::maybe_run_information_gap_recovery(std::unique_lock<std::mutex>& lock,
+                                                             nlohmann::json* revised_meta) {
+    if (!lock.owns_lock())
+        return false;
+    if (!information_gap_recovery_enabled_unlocked())
+        return false;
+    if (!llm_interface_)
+        return false;
+    if (stop_requested_.load())
+        return false;
+    if (information_gap_persist_blocked_)
+        return false;
+    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED ||
+        state_ == ControllerState::COMPLETED) {
         return false;
     }
-    if (!goal_wall_clock_budget_block_reason_unlocked().empty()) return false;
-    if (!information_gap_quiescent_unlocked()) return false;
-    if (current_plan_.information_gap_recovery_count
-        >= Thoth::InformationGapRecovery::kMaxRecoveriesPerPlan) {
+    if (!goal_wall_clock_budget_block_reason_unlocked().empty())
+        return false;
+    if (!information_gap_quiescent_unlocked())
+        return false;
+    if (current_plan_.information_gap_recovery_count >=
+        Thoth::InformationGapRecovery::kMaxRecoveriesPerPlan) {
         return false;
     }
-    if (current_trajectory_.capture_present
-        && Thoth::InformationGapRecovery::recoveryAddedNewContentRecordedFalse(
-               current_trajectory_.capture)) {
+    if (current_trajectory_.capture_present &&
+        Thoth::InformationGapRecovery::recoveryAddedNewContentRecordedFalse(
+            current_trajectory_.capture)) {
         return false;
     }
 
@@ -2903,13 +2906,13 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
             (void)persist_current_plan_unlocked();
             return false;
         }
-        if (Thoth::InformationGapRecovery::queryRepeatsExistingRetrieval(
-                current_plan_, auth.requirement_query)) {
+        if (Thoth::InformationGapRecovery::queryRepeatsExistingRetrieval(current_plan_,
+                                                                         auth.requirement_query)) {
             (void)persist_current_plan_unlocked();
             return false;
         }
-        return apply_information_gap_recovery_unlocked(
-            step_id, auth.requirement_query, revised_meta);
+        return apply_information_gap_recovery_unlocked(step_id, auth.requirement_query,
+                                                       revised_meta);
     };
 
     if (!assess_step) {
@@ -2918,10 +2921,10 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
         if (!rec) {
             rec = Thoth::MidEpisodeAssessment::latestAccepted(current_trajectory_.capture);
         }
-        if (!rec) return false;
+        if (!rec)
+            return false;
         const std::string step_id = rec->value("after_step_id", "");
-        return tryAuthorizeAndApply(
-            Thoth::InformationGapRecovery::parsedFromRecord(*rec), step_id);
+        return tryAuthorizeAndApply(Thoth::InformationGapRecovery::parsedFromRecord(*rec), step_id);
     }
 
     const std::string assess_step_id = assess_step->step_id;
@@ -2933,8 +2936,8 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
         if (env && env->contains("records") && (*env)["records"].is_array()) {
             const auto& records = (*env)["records"];
             for (auto it = records.rbegin(); it != records.rend(); ++it) {
-                if (it->is_object() && it->value("status", "") == "accepted"
-                    && it->value("after_step_id", "") == assess_step_id) {
+                if (it->is_object() && it->value("status", "") == "accepted" &&
+                    it->value("after_step_id", "") == assess_step_id) {
                     reused = &(*it);
                     break;
                 }
@@ -2942,22 +2945,21 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
         }
     }
     if (!reused) {
-        reused = Thoth::InformationGapRecovery::acceptedRecordForStep(
-            current_trajectory_.capture, assess_step_id);
+        reused = Thoth::InformationGapRecovery::acceptedRecordForStep(current_trajectory_.capture,
+                                                                      assess_step_id);
     }
     if (reused) {
-        return tryAuthorizeAndApply(
-            Thoth::InformationGapRecovery::parsedFromRecord(*reused), assess_step_id);
+        return tryAuthorizeAndApply(Thoth::InformationGapRecovery::parsedFromRecord(*reused),
+                                    assess_step_id);
     }
 
     const int max_attempts = config_ ? config_->max_mid_episode_assessment_attempts : 2;
     int attempt_index = 0;
     const int prior_attempts =
         Thoth::InformationGapRecovery::attemptCount(current_trajectory_.capture);
-    if (!Thoth::InformationGapRecovery::beginAttempt(
-            current_trajectory_.capture, max_attempts, &attempt_index)) {
-        Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture,
-                                                      assess_step_id);
+    if (!Thoth::InformationGapRecovery::beginAttempt(current_trajectory_.capture, max_attempts,
+                                                     &attempt_index)) {
+        Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture, assess_step_id);
         (void)persist_current_plan_unlocked();
         return false;
     }
@@ -2970,8 +2972,8 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
 
     auto [clean_goal, _] = splitPlanReuseInjection(current_plan_.goal);
     const std::string traj_id = current_trajectory_.trajectory_id.empty()
-        ? ("traj-" + current_plan_.plan_id)
-        : current_trajectory_.trajectory_id;
+                                    ? ("traj-" + current_plan_.plan_id)
+                                    : current_trajectory_.trajectory_id;
     Thoth::MidEpisodeAssessment::TipIdentity tip;
     tip.plan_id = current_plan_.plan_id;
     tip.trajectory_id = traj_id;
@@ -2980,13 +2982,10 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
     tip.controller_state = static_cast<int>(state_);
 
     nlohmann::json traj_json = current_trajectory_.to_json();
-    const std::string body =
-        Thoth::MidEpisodeAssessment::buildCompactTrajectoryBody(traj_json);
-    const std::string prompt =
-        Thoth::MidEpisodeAssessment::buildCheckpointPrompt(clean_goal, body);
-    const std::string evidence_key =
-        std::string("information_gap_assess:") + traj_id + ":" + assess_step_id + ":"
-        + std::to_string(attempt_index);
+    const std::string body = Thoth::MidEpisodeAssessment::buildCompactTrajectoryBody(traj_json);
+    const std::string prompt = Thoth::MidEpisodeAssessment::buildCheckpointPrompt(clean_goal, body);
+    const std::string evidence_key = std::string("information_gap_assess:") + traj_id + ":" +
+                                     assess_step_id + ":" + std::to_string(attempt_index);
 
     const std::string call_plan = current_plan_.plan_id;
     const std::string call_session = session_id_;
@@ -3009,17 +3008,18 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
     }
     lock.lock();
 
-    if (stop_requested_.load()) return false;
-    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
-        || state_ == ControllerState::COMPLETED) {
+    if (stop_requested_.load())
+        return false;
+    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED ||
+        state_ == ControllerState::COMPLETED) {
         return false;
     }
 
     Thoth::MidEpisodeAssessment::TipIdentity actual;
     actual.plan_id = current_plan_.plan_id;
     actual.trajectory_id = current_trajectory_.trajectory_id.empty()
-        ? ("traj-" + current_plan_.plan_id)
-        : current_trajectory_.trajectory_id;
+                               ? ("traj-" + current_plan_.plan_id)
+                               : current_trajectory_.trajectory_id;
     actual.after_step_id = assess_step_id;
     actual.tip_step_count = static_cast<int>(current_trajectory_.steps.size());
     actual.controller_state = static_cast<int>(state_);
@@ -3036,28 +3036,20 @@ bool ExecutiveController::maybe_run_information_gap_recovery(
     }
 
     if (!generated.ok) {
-        Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture,
-                                                      assess_step_id);
+        Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture, assess_step_id);
         (void)persist_current_plan_unlocked();
         return false;
     }
     const auto parsed = Thoth::MidEpisodeAssessment::parseModelResponse(generated.text);
     if (!parsed.ok) {
-        Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture,
-                                                      assess_step_id);
+        Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture, assess_step_id);
         (void)persist_current_plan_unlocked();
         return false;
     }
 
     auto record = Thoth::MidEpisodeAssessment::makeAcceptedRecord(
-        evidence_key,
-        nowMs(),
-        assess_step_id,
-        tip.plan_id,
-        tip.trajectory_id,
-        tip.tip_step_count,
-        clean_goal,
-        parsed);
+        evidence_key, nowMs(), assess_step_id, tip.plan_id, tip.trajectory_id, tip.tip_step_count,
+        clean_goal, parsed);
     record["provenance"] = {
         {"kind", Thoth::InformationGapRecovery::kProvenanceKind},
         {"refs", nlohmann::json::array()},
