@@ -2983,7 +2983,8 @@ bool ExecutiveController::maybe_run_information_gap_recovery(std::unique_lock<st
 
     nlohmann::json traj_json = current_trajectory_.to_json();
     const std::string body = Thoth::MidEpisodeAssessment::buildCompactTrajectoryBody(traj_json);
-    const std::string prompt = Thoth::MidEpisodeAssessment::buildCheckpointPrompt(clean_goal, body);
+    const std::string prompt =
+        Thoth::MidEpisodeAssessment::buildInformationGapAssessPrompt(clean_goal, body);
     const std::string evidence_key = std::string("information_gap_assess:") + traj_id + ":" +
                                      assess_step_id + ":" + std::to_string(attempt_index);
 

@@ -845,8 +845,30 @@ inline std::string buildCompactTrajectoryBody(const nlohmann::json& trajectory_j
     return body;
 }
 
-inline std::string buildCheckpointPrompt(const std::string& goal_from_state,
-                                         const std::string& trajectory_body) {
+inline constexpr const char* kCheckpointAssessmentRules =
+    "- discovered: what has been learned or retrieved so far (may be empty).\n"
+    "- goal_accomplished: whether the supplied goal is already satisfied.\n"
+    "- unresolved: remaining information gap (empty if accomplished).\n"
+    "- next_if_any: what should happen next, if anything (empty if none).\n"
+    "- next_capability: closed identifier; empty string allowed if none.\n"
+    "- next_tool: registered tool name only when next_capability is tool; else empty.\n";
+
+inline constexpr const char* kInformationGapAssessmentRules =
+    "- discovered: what has been learned or retrieved so far (may be empty).\n"
+    "- goal_accomplished: satisfaction of the supplied objective. yes when satisfied, "
+    "no when not yet satisfied, and unclear when satisfaction itself cannot be assessed.\n"
+    "- unresolved: remaining information gap (empty if accomplished).\n"
+    "- next_if_any: what should happen next, if anything (empty if none).\n"
+    "- next_capability: closed identifier; empty string allowed if none. "
+    "Recommend retrieval when required information is missing from retrieved evidence "
+    "and additional corpus retrieval could reasonably resolve it. "
+    "Do not recommend further retrieval when existing evidence establishes that the "
+    "requested fact cannot be determined.\n"
+    "- next_tool: registered tool name only when next_capability is tool; else empty. "
+    "Do not invent tools.\n";
+
+inline std::string buildAssessmentPrompt(const std::string& goal_from_state,
+                                         const std::string& trajectory_body, const char* rules) {
     std::ostringstream core;
     core << "You are recording a provisional mid-episode reasoning checkpoint for Thoth.\n"
             "The original goal is supplied below — do NOT restate or rewrite it.\n"
@@ -860,16 +882,21 @@ inline std::string buildCheckpointPrompt(const std::string& goal_from_state,
             "\"next_capability\":\"retrieval|llm|tool|external|none\","
             "\"next_tool\":\"string\"}\n"
             "Rules:\n"
-            "- discovered: what has been learned or retrieved so far (may be empty).\n"
-            "- goal_accomplished: whether the supplied goal is already satisfied.\n"
-            "- unresolved: remaining information gap (empty if accomplished).\n"
-            "- next_if_any: what should happen next, if anything (empty if none).\n"
-            "- next_capability: closed identifier; empty string allowed if none.\n"
-            "- next_tool: registered tool name only when next_capability is tool; else empty.\n"
-            "Do not invent verification. Do not emit rationale/confidence/metadata fields.\n\n";
+         << rules
+         << "Do not invent verification. Do not emit rationale/confidence/metadata fields.\n\n";
     core << "[Goal — supplied; do not restate]\n" << goal_from_state << "\n\n";
     core << "[Episode so far]\n" << trajectory_body << "\n";
     return core.str();
+}
+
+inline std::string buildCheckpointPrompt(const std::string& goal_from_state,
+                                         const std::string& trajectory_body) {
+    return buildAssessmentPrompt(goal_from_state, trajectory_body, kCheckpointAssessmentRules);
+}
+
+inline std::string buildInformationGapAssessPrompt(const std::string& goal_from_state,
+                                                   const std::string& trajectory_body) {
+    return buildAssessmentPrompt(goal_from_state, trajectory_body, kInformationGapAssessmentRules);
 }
 
 /** Tip identity snapshot for post-unlock stale checks. */
