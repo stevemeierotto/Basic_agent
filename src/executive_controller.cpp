@@ -3482,6 +3482,9 @@ void ExecutiveController::continue_pending_reflection(ForegroundAdmission* admis
                 stop_requested_ = true;
                 running_ = false;
             } else {
+                // A successor inherits its predecessor through the brief, stored lineage
+                // and T, never through a prefetch made for one of the old steps.
+                retire_in_flight_work_unlocked();
                 current_plan_ = successor;
                 information_gap_persist_blocked_ = false;
                 active_sets_.clear();
