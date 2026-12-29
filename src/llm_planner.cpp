@@ -34,10 +34,13 @@
 
 namespace {
 
-std::optional<Memory::CognateStrategyRecord> selectRelevantStrategy(
-    Memory& memory,
-    EmbeddingEngine& engine,
-    const std::vector<float>& goal_embedding) {
+struct SelectedStrategy {
+    Memory::CognateStrategyRecord record;
+    float similarity = 0.0f; // Goal cosine the strategy was selected on
+};
+
+std::optional<SelectedStrategy> selectRelevantStrategy(Memory& memory, EmbeddingEngine& engine,
+                                                       const std::vector<float>& goal_embedding) {
     auto strategies = memory.getAllStrategies();
     if (strategies.empty() || goal_embedding.empty()) {
         return std::nullopt;
@@ -64,7 +67,7 @@ std::optional<Memory::CognateStrategyRecord> selectRelevantStrategy(
     if (!best.has_value() || bestScore < Thoth::PlannerInjection::kMinStrategySimilarity) {
         return std::nullopt;
     }
-    return best;
+    return SelectedStrategy{std::move(*best), bestScore};
 }
 
 std::string formatStrategyContext(const Memory::CognateStrategyRecord& strategy, float similarity) {
@@ -462,23 +465,21 @@ Plan LLMPlanner::create_plan(const std::string& goal,
 
         const auto strategy = selectRelevantStrategy(*memory_, *rag_->engine, goal_embedding);
         if (strategy.has_value()) {
-            const std::string embedText = strategy->description + " " + strategy->step_pattern_json;
-            auto strategy_emb = rag_->engine->embed(embedText);
-            if (!rag_->engine->acceptsStoredEmbedding(strategy_emb)) {
-                strategy_emb.clear();
-            }
-            strategy_similarity = GragScorer::cosine_similarity(goal_embedding, strategy_emb);
-            strategy_context = formatStrategyContext(*strategy, strategy_similarity);
+            // The threshold implies an accepted vector: goal_embedding is accepted, and a
+            // vector of any other size scores 0.
+            strategy_similarity = strategy->similarity;
+            strategy_context = formatStrategyContext(strategy->record, strategy_similarity);
             strategy_injected = true;
             selection.strategy_selected = true;
-            selection.strategy_id = strategy->strategy_id;
+            selection.strategy_id = strategy->record.strategy_id;
             selection.strategy_similarity = strategy_similarity;
             selection.strategy_selected_bytes = strategy_context.size();
 
-            StructuredLogger::instance().log(LogLevel::Info, "planner", "STRATEGY_INJECTION",
+            StructuredLogger::instance().log(
+                LogLevel::Info, "planner", "STRATEGY_INJECTION",
                 "Injected top-1 scored strategy into planner prompt",
                 {{"goal", prompt_goal},
-                 {"strategy_id", strategy->strategy_id},
+                 {"strategy_id", strategy->record.strategy_id},
                  {"similarity", strategy_similarity},
                  {"min_similarity", Thoth::PlannerInjection::kMinStrategySimilarity}});
         }
