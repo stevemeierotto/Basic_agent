@@ -373,6 +373,13 @@ protected:
     bool isPrefetchStillValid_unlocked(const PlanStep& step) const;
     void invalidatePrefetchForStep_unlocked(const std::string& failed_step_id);
     void collectPrefetchResults_unlocked();
+    /**
+     * Detach running steps and prefetches from the plan being replaced. Results are
+     * matched by step_id, which independent plans share. Running work is not cancelled.
+     */
+    void retire_in_flight_work_unlocked();
+    /** Discard retired results that have finished. Never waits for a running one. */
+    void reap_retired_work_unlocked();
     int maxParallelRetrieval_unlocked() const;
     bool retrievalPrefetchEnabled_unlocked() const;
 
@@ -471,6 +478,8 @@ protected:
     std::unordered_map<std::string, StepResult> prefetch_cache_;
     std::vector<std::future<StepResult>> prefetch_futures_;
     std::vector<std::string> prefetch_step_ids_;
+    /** Work of replaced plans. Its results are discarded; the destructor waits for it. */
+    std::vector<std::future<StepResult>> retired_step_futures_;
     int retrieval_prefetch_hits_ = 0;
     /** Live-run latch after a recovery persist failure; resume may retry. */
     bool information_gap_persist_blocked_ = false;

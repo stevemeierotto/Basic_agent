@@ -445,11 +445,13 @@ public:
         plan.plan_id = "concurrent-plan-" + std::to_string(call_count_);
         plan.goal = goal;
 
+        // Both plans use the same step_id, as generated plans do. The task tells them apart.
+        const std::string task = goal.find("slow") != std::string::npos ? "slow-task" : "fast-task";
         PlanStep step;
-        step.step_id = goal.find("slow") != std::string::npos ? "slow-step" : "fast-step";
-        step.description = step.step_id;
+        step.step_id = "synthesize";
+        step.description = task;
         step.type = StepType::LLM;
-        step.payload = {{"prompt", step.step_id}};
+        step.payload = {{"prompt", task}};
         plan.steps.push_back(step);
         return plan;
     }
@@ -859,14 +861,22 @@ static RobustnessCaseOutcome runRobustnessScenario(const RobustnessCaseSpec& spe
         controller.set_llm_interface(&llm);
 
         std::atomic<bool> terminal{false};
+        std::atomic<bool> slowStarted{false};
+        std::atomic<bool> slowFinished{false};
+        std::atomic<bool> fastStarted{false};
         controller.set_event_callback([&](const ControllerEvent& ev) {
             if (ev.type == EventType::PLAN_COMPLETED || ev.type == EventType::PLAN_FAILED) {
                 terminal.store(true);
+            } else if (ev.type == EventType::STEP_STARTED) {
+                (ev.plan_id == "concurrent-plan-1" ? slowStarted : fastStarted).store(true);
+            } else if (ev.type == EventType::STEP_COMPLETED && ev.plan_id == "concurrent-plan-1") {
+                slowFinished.store(true);
             }
         });
 
         controller.execute_goal("slow concurrent goal", attribution);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const bool slowInFlight = slowStarted.load() && !slowFinished.load();
         controller.execute_goal("fast concurrent goal", attribution);
 
         int ticks = 150;
@@ -877,12 +887,26 @@ static RobustnessCaseOutcome runRobustnessScenario(const RobustnessCaseSpec& spe
         out.terminal_state = stateName(controller.get_state());
         out.planner_calls = planner->call_count();
         out.duration_ms = nowMs() - start;
-        const bool fastActive = controller.get_current_plan().goal.find("fast") != std::string::npos;
-        out.pass = out.terminal_state == "COMPLETED" && out.planner_calls >= 2 && fastActive;
-        out.pass_reason = out.pass ? "terminal_state=COMPLETED active_goal=fast planner_calls>=2"
-                                   : "concurrent goal handoff did not complete on the second goal";
-        out.details = {{"active_goal", controller.get_current_plan().goal},
-                       {"planner_calls", out.planner_calls}};
+        const Plan active = controller.get_current_plan();
+        const bool fastActive = active.goal.find("fast") != std::string::npos;
+        // The mock result carries its own prompt, which names the task it answered.
+        const std::string answered =
+            active.steps.empty() ? std::string() : active.steps.front().result.dump();
+        const bool resultOwned = answered.find("fast-task") != std::string::npos &&
+                                 answered.find("slow-task") == std::string::npos;
+        const bool ownershipOk = slowInFlight && fastStarted.load() && resultOwned;
+        out.pass = out.terminal_state == "COMPLETED" && out.planner_calls >= 2 && fastActive &&
+                   ownershipOk;
+        out.pass_reason =
+            out.pass
+                ? "terminal_state=COMPLETED active_goal=fast planner_calls>=2 result_owner=fast"
+            : !ownershipOk ? "second goal did not run and keep its own step result"
+                           : "concurrent goal handoff did not complete on the second goal";
+        out.details = {{"active_goal", active.goal},
+                       {"planner_calls", out.planner_calls},
+                       {"first_step_in_flight", slowInFlight},
+                       {"second_step_started", fastStarted.load()},
+                       {"result_owned_by_second_goal", resultOwned}};
         fs::remove(cfg.database_path);
         return out;
     }

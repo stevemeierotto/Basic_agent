@@ -372,6 +372,26 @@ void ExecutiveController::collectPrefetchResults_unlocked() {
     }
 }
 
+void ExecutiveController::retire_in_flight_work_unlocked() {
+    reap_retired_work_unlocked();
+    for (auto* futures : {&active_step_futures_, &prefetch_futures_}) {
+        for (auto& fut : *futures) {
+            retired_step_futures_.push_back(std::move(fut));
+        }
+        futures->clear();
+    }
+    active_step_ids_.clear();
+    prefetch_step_ids_.clear();
+    prefetch_cache_.clear();
+}
+
+void ExecutiveController::reap_retired_work_unlocked() {
+    std::erase_if(retired_step_futures_, [](const std::future<StepResult>& fut) {
+        return !fut.valid() ||
+               fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    });
+}
+
 ExecutiveController::ExecutiveController(
     std::shared_ptr<IPlanner> planner,
     std::shared_ptr<ToolRegistry> tool_registry,
@@ -403,17 +423,13 @@ ExecutiveController::~ExecutiveController() {
     discovery_cv_.notify_all();
     std::unique_ptr<std::thread> thread_to_join;
     std::unique_ptr<std::thread> discovery_to_join;
-    std::vector<std::future<StepResult>> step_futures;
-    std::vector<std::future<StepResult>> preload_futures;
+    std::vector<std::future<StepResult>> outstanding;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_requested_ = true;
         thread_to_join = std::move(loop_thread_);
         discovery_to_join = std::move(discovery_thread_);
-        step_futures = std::move(active_step_futures_);
-        preload_futures = std::move(prefetch_futures_);
-        active_step_ids_.clear();
-        prefetch_step_ids_.clear();
+        retire_in_flight_work_unlocked();
     }
     if (thread_to_join && thread_to_join->joinable()) {
         thread_to_join->join();
@@ -421,15 +437,13 @@ ExecutiveController::~ExecutiveController() {
     if (discovery_to_join && discovery_to_join->joinable()) {
         discovery_to_join->join();
     }
-    for (auto& fut : step_futures) {
-        if (fut.valid()) {
-            try {
-                fut.wait();
-            } catch (...) {
-            }
-        }
+    {
+        // The loop may have dispatched once more before it exited.
+        std::lock_guard<std::mutex> lock(mutex_);
+        retire_in_flight_work_unlocked();
+        outstanding = std::move(retired_step_futures_);
     }
-    for (auto& fut : preload_futures) {
+    for (auto& fut : outstanding) {
         if (fut.valid()) {
             try {
                 fut.wait();
@@ -614,6 +628,7 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
         plan_reused_ = false;
         benchmark_attribution_ = benchmark;
         mtcp_task_id_ = mtcp_task_id;
+        retire_in_flight_work_unlocked();
         reset_goal_metrics_unlocked();
         transition_to_unlocked(ControllerState::PLANNING);
         // Drop the previous goal's retrieval sets before this goal retrieves.
@@ -909,9 +924,15 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         information_gap_persist_blocked_ = false;
         flush_cognitive_metrics_outbox_unlocked();
 
-        // Resuming the plan already held keeps its T. Any other plan starts without one.
+        // Resuming the plan already held keeps its T and running work. Any other plan
+        // starts without them.
         if (plan.plan_id != current_plan_.plan_id) {
+            retire_in_flight_work_unlocked();
             clear_trajectory_embedding_unlocked();
+            // The resumed plan adds this counter to its own checkpointed totals.
+            if (llm_interface_) {
+                llm_interface_->resetSessionTokenUsage();
+            }
         }
         current_plan_ = plan;
         current_plan_.updated_at_ms = nowMs();
@@ -1489,6 +1510,7 @@ void ExecutiveController::evaluate_state() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        reap_retired_work_unlocked();
         collectPrefetchResults_unlocked();
 
         // Check for completed futures
@@ -4686,9 +4708,6 @@ void ExecutiveController::reset_goal_metrics_unlocked() {
     token_base_prompt_ = 0;
     token_base_completion_ = 0;
     token_base_total_ = 0;
-    prefetch_cache_.clear();
-    prefetch_futures_.clear();
-    prefetch_step_ids_.clear();
     retrieval_prefetch_hits_ = 0;
 }
 
