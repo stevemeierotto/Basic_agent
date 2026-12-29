@@ -17,6 +17,8 @@
 #include "plan_validator.h"
 
 #include <optional>
+#include <string>
+#include <vector>
 
 class Config;
 
@@ -119,7 +121,16 @@ private:
     bool allowIntentScaffold() const;
 
     std::string generate_uuid();
-    void save_plan(const Plan& plan);
+    /** Accepted raw-goal vector and the exact text it was embedded from. */
+    struct GoalEmbedding {
+        std::string text;
+        std::vector<float> vector;
+    };
+    /**
+     * Persists the plan row. Reuses `goal` only when its vector is nonempty and its
+     * text equals the goal text this call would embed. Otherwise embeds here.
+     */
+    void save_plan(const Plan& plan, const GoalEmbedding& goal = {});
     std::string buildRevisionPromptText(const Plan& existing_plan,
                                         const nlohmann::json& step_result) const;
     void logGeneration(const Thoth::GenerationOutcome& outcome,
