@@ -3957,6 +3957,22 @@ void ExecutiveController::update_goal_embedding_unlocked(
     }
 }
 
+namespace {
+
+/** Text embedded as C. The progress fields are a deferred placeholder (docs/GRAG.md 8.3). */
+std::string currentStateText(const std::string& clean_goal) {
+    nlohmann::json state;
+    state["schema_version"] = 2;
+    state["goal"] = clean_goal;
+    state["completed_steps_summary"] = "none";
+    state["remaining_steps_summary"] = "none";
+    state["constraints"] = "none";
+    state["known_blockers"] = "none";
+    return state.dump();
+}
+
+} // namespace
+
 void ExecutiveController::update_current_embedding() {
     std::vector<EmbeddingFailureNotice> failures;
     {
@@ -3970,16 +3986,16 @@ void ExecutiveController::update_current_embedding_unlocked(
     std::vector<EmbeddingFailureNotice>* failures) {
     if (!rag_ || !rag_->engine) return;
 
-    nlohmann::json state;
-    state["schema_version"] = 2;
-    state["goal"] = Thoth::cleanGoalForStorage(current_plan_.goal);
-    state["completed_steps_summary"] = "none";
-    state["remaining_steps_summary"] = "none";
-    state["constraints"] = "none";
-    state["known_blockers"] = "none";
+    const std::string state_str = currentStateText(Thoth::cleanGoalForStorage(current_plan_.goal));
+    if (state_str == current_embedding_text_ &&
+        rag_->engine->acceptsStoredEmbedding(current_embedding_)) {
+        // Same text, accepted vector: keep it. Chat may have replaced the RAG slot.
+        rag_->setCurrentEmbedding(current_embedding_);
+        return;
+    }
 
-    const std::string state_str = state.dump();
     current_embedding_ = rag_->engine->embed(state_str);
+    current_embedding_text_ = state_str;
     if (!rag_->engine->acceptsStoredEmbedding(current_embedding_)) {
         current_embedding_.clear();
     }
@@ -4004,16 +4020,8 @@ void ExecutiveController::refresh_goal_state_embeddings_unlocked(
     structured_goal["type"] = "goal";
     structured_goal["content"] = clean_goal;
 
-    nlohmann::json state;
-    state["schema_version"] = 2;
-    state["goal"] = clean_goal;
-    state["completed_steps_summary"] = "none";
-    state["remaining_steps_summary"] = "none";
-    state["constraints"] = "none";
-    state["known_blockers"] = "none";
-
     const std::string goal_str = structured_goal.dump();
-    const std::string state_str = state.dump();
+    const std::string state_str = currentStateText(clean_goal);
     const auto batch = rag_->engine->embedBatch({goal_str, state_str});
     if (batch.size() < 2) {
         return;
@@ -4021,6 +4029,7 @@ void ExecutiveController::refresh_goal_state_embeddings_unlocked(
 
     goal_embedding_ = batch[0];
     current_embedding_ = batch[1];
+    current_embedding_text_ = state_str;
     if (!rag_->engine->acceptsStoredEmbedding(goal_embedding_)) {
         goal_embedding_.clear();
     }
@@ -4084,6 +4093,7 @@ void ExecutiveController::clear_embeddings() {
 void ExecutiveController::clear_embeddings_unlocked() {
     goal_embedding_.clear();
     current_embedding_.clear();
+    current_embedding_text_.clear();
     trajectory_embedding_.clear();
     if (rag_) {
         rag_->setGoalEmbedding({});

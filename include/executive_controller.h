@@ -476,10 +476,13 @@ protected:
     // GRAG embeddings
     std::vector<float> goal_embedding_;    // G
 
-    // Updated after each STEP_COMPLETED. Represents where the plan
+    // Checked after each STEP_COMPLETED. Represents where the plan
     // currently is in semantic space relative to the goal.
     // NOT updated on STEP_FAILED — state is unchanged on failure.
     std::vector<float> current_embedding_; // C
+    // Text current_embedding_ was embedded from. A step re-embeds C only when
+    // this text changed or C has no accepted vector.
+    std::string current_embedding_text_;
 
     // Phase 5.5: Trajectory embedding (T)
     std::vector<float> trajectory_embedding_;
