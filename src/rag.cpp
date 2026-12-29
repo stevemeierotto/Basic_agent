@@ -60,20 +60,29 @@ void stampDenseQueryDiagnosticsProfile(GragDiagnostics& diagnostics) {
     diagnostics.graph_max_contribution = 0.0f;
 }
 
-void applyDenseQueryRanking(std::vector<std::pair<CodeChunk, float>>& rag_results,
-                            EmbeddingEngine* engine,
-                            const std::string& query,
-                            int topK,
-                            GragDiagnostics& diagnostics,
-                            std::vector<CodeChunk>& finalMatches) {
-    std::vector<float> q_emb;
-    if (engine) {
-        q_emb = engine->embed(query);
-        if (!engine->acceptsStoredEmbedding(q_emb)) {
-            q_emb.clear();
-        }
+/**
+ * Consumer gate for warm-memory merge and dense ranking.
+ * IndexManager recall still accepts any nonempty vector, including a
+ * non-strict External TfIdf fallback. Warm/dense reject that fallback.
+ */
+std::vector<float> acceptedQueryEmbedding(EmbeddingEngine* engine,
+                                          const std::vector<float>& candidate) {
+    if (!engine || !engine->acceptsStoredEmbedding(candidate)) {
+        return {};
     }
+    return candidate;
+}
 
+std::vector<float> embedAcceptedQuery(EmbeddingEngine* engine, const std::string& query) {
+    if (!engine) {
+        return {};
+    }
+    return acceptedQueryEmbedding(engine, engine->embed(query));
+}
+
+void applyDenseQueryRanking(std::vector<std::pair<CodeChunk, float>>& rag_results,
+                            const std::vector<float>& q_emb, int topK, GragDiagnostics& diagnostics,
+                            std::vector<CodeChunk>& finalMatches) {
     std::vector<std::pair<CodeChunk, float>> scored;
     scored.reserve(rag_results.size());
     for (auto& entry : rag_results) {
@@ -254,7 +263,24 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
         diagnostics.cognitive_state_class = cForClass.empty() ? "empty" : "unknown";
     }
     
-    auto rawResults = indexManager->retrieveChunks(query, recallK, activeScope);
+    // Dense-only shared-engine reuse: one query embed for this retrieveRelevant
+    // call when IndexManager and RAGPipeline use the same engine. A valid accepted
+    // vector is reused by warm merge and dense ranking. That removes the later
+    // successful-path embed calls and also removes those calls' independent
+    // failure opportunities. An empty or consumer-rejected initial vector still
+    // leaves the later stages free to embed again, preserving fallback.
+    // GRAG, requirement-directed, and split-engine calls leave shared_query_vec
+    // empty and keep independent embeds. Standalone
+    // IndexManager::retrieveChunks(query, ...) still embeds internally.
+    std::vector<float> shared_query_vec;
+    const bool reuse_query_embedding = dense_mode && indexManager->usesEngine(engine.get());
+    std::vector<std::pair<std::string, float>> rawResults;
+    if (reuse_query_embedding) {
+        shared_query_vec = engine->embed(query);
+        rawResults = indexManager->retrieveChunks(shared_query_vec, recallK, activeScope);
+    } else {
+        rawResults = indexManager->retrieveChunks(query, recallK, activeScope);
+    }
 
     std::vector<std::pair<CodeChunk, float>> rag_results;
     for (const auto& [chunkCode, score] : rawResults) {
@@ -270,9 +296,9 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
     // Remaining pool differences vs pure index: warm rows; filename coverage;
     // IndexManager scope oversample; live_pin may drop incompatible warm emb.
     if (memory && engine) {
-        std::vector<float> q_emb = engine->embed(query);
-        if (!engine->acceptsStoredEmbedding(q_emb)) {
-            q_emb.clear();
+        std::vector<float> q_emb = acceptedQueryEmbedding(engine.get(), shared_query_vec);
+        if (q_emb.empty()) {
+            q_emb = embedAcceptedQuery(engine.get(), query);
         }
         const std::string live_pin =
             q_emb.empty() ? std::string() : engine->makeCompatibilityId();
@@ -398,8 +424,11 @@ std::vector<CodeChunk> RAGPipeline::retrieveRelevant(const std::string& query,
             || (dense_mode && (!g_emb.empty() || !goalEmbedding.empty()));
 
         if (dense_mode) {
-            applyDenseQueryRanking(rag_results, engine.get(), query, topK, diagnostics,
-                                   finalMatches);
+            std::vector<float> q_emb = acceptedQueryEmbedding(engine.get(), shared_query_vec);
+            if (q_emb.empty()) {
+                q_emb = embedAcceptedQuery(engine.get(), query);
+            }
+            applyDenseQueryRanking(rag_results, q_emb, topK, diagnostics, finalMatches);
         } else {
             EmbeddingEngine* tfidf = indexManager->getTfIdfEngine();
             std::vector<std::pair<CodeChunk, float>> rescored_results;

@@ -134,6 +134,13 @@ public:
     bool shouldReindexFile(const std::string& filePath);
     std::vector<std::pair<std::string,float>> retrieveChunks(const std::string& query, int topK,
                                                              const Thoth::RetrievalScope* scope = nullptr);
+    /**
+     * Rank with an already computed query vector. Does not embed.
+     * Empty queryVec returns no hits. Standalone string retrieveChunks still embeds.
+     */
+    std::vector<std::pair<std::string, float>>
+    retrieveChunks(const std::vector<float>& queryVec, int topK,
+                   const Thoth::RetrievalScope* scope = nullptr);
 
     /** TCB2 / TCB3 — bind ingested document to Agent Context (v1: owner = session_id). */
     void registerAttachmentOwner(const std::string& normalizedPath,
@@ -142,6 +149,11 @@ public:
     void classifyAllChunksMetadata();
 
     EmbeddingEngine* getTfIdfEngine() const { return localTfIdfEngine.get(); }
+
+    /** Pointer identity only. True when this index embeds with exactly this engine. */
+    bool usesEngine(const EmbeddingEngine* candidate) const {
+        return candidate != nullptr && engine == candidate;
+    }
 
     void setEventCallback(EventCallback cb) { eventCallback = cb; }
     void setSessionId(const std::string& id) { session_id = id; }

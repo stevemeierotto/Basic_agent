@@ -653,7 +653,13 @@ std::vector<std::pair<std::string, float>> IndexManager::retrieveChunks(
         return {};
     }
     const std::vector<float> queryVec = engine->embed(query);
-    if (queryVec.empty()) {
+    return retrieveChunks(queryVec, topK, scope);
+}
+
+std::vector<std::pair<std::string, float>>
+IndexManager::retrieveChunks(const std::vector<float>& queryVec, int topK,
+                             const Thoth::RetrievalScope* scope) {
+    if (topK <= 0 || queryVec.empty()) {
         return {};
     }
 
