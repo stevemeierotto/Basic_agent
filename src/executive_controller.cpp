@@ -620,6 +620,8 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
         active_sets_.clear();
         active_sets_plan_id_.clear();
         retrieval_sets_memory_authoritative_ = true;
+        // T describes the previous goal's steps. Clear it before this goal retrieves.
+        clear_trajectory_embedding_unlocked();
 
         current_plan_ = Plan();
         current_plan_.updated_at_ms = nowMs();
@@ -907,6 +909,10 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
         information_gap_persist_blocked_ = false;
         flush_cognitive_metrics_outbox_unlocked();
 
+        // Resuming the plan already held keeps its T. Any other plan starts without one.
+        if (plan.plan_id != current_plan_.plan_id) {
+            clear_trajectory_embedding_unlocked();
+        }
         current_plan_ = plan;
         current_plan_.updated_at_ms = nowMs();
         benchmark_attribution_ = {};
@@ -4094,10 +4100,17 @@ void ExecutiveController::clear_embeddings_unlocked() {
     goal_embedding_.clear();
     current_embedding_.clear();
     current_embedding_text_.clear();
-    trajectory_embedding_.clear();
     if (rag_) {
         rag_->setGoalEmbedding({});
         rag_->setCurrentEmbedding({});
+    }
+    clear_trajectory_embedding_unlocked();
+}
+
+void ExecutiveController::clear_trajectory_embedding_unlocked() {
+    trajectory_embedding_.clear();
+    // Retrieval falls back to the pipeline slot when a step carries no T.
+    if (rag_) {
         rag_->setTrajectoryEmbedding({});
     }
 }

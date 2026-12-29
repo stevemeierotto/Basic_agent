@@ -214,6 +214,8 @@ protected:
     void refresh_goal_state_embeddings_unlocked(std::vector<EmbeddingFailureNotice>* failures);
     void update_trajectory_embedding_unlocked();
     void clear_embeddings_unlocked();
+    /** Drop T here and in the RAGPipeline slot. Revisions and successors keep it. */
+    void clear_trajectory_embedding_unlocked();
     nlohmann::json store_plan_history(float success_score);
     /**
      * EGAR Stage 2 autonomous content evaluation. Must not run while mutex_
