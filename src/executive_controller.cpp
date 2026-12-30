@@ -276,7 +276,8 @@ int ExecutiveController::countActiveRetrievals_unlocked() const {
 }
 
 bool ExecutiveController::isRetrievalPrefetchCandidate_unlocked(const PlanStep& step) const {
-    if (step.type != StepType::RETRIEVAL || step.status != StepStatus::PENDING) {
+    // A retrieval payload can name a tool. That must not run before its dependency, or twice.
+    if (step.status != StepStatus::PENDING || !isOrdinaryReadOnlyRetrieval(step)) {
         return false;
     }
     // Query text may depend on a still-running LLM dependency.
@@ -286,13 +287,14 @@ bool ExecutiveController::isRetrievalPrefetchCandidate_unlocked(const PlanStep& 
     if (prefetch_cache_.count(step.step_id) > 0) {
         return false;
     }
-    if (std::find(active_step_ids_.begin(), active_step_ids_.end(), step.step_id) != active_step_ids_.end()) {
-        return false;
-    }
-    if (std::find(prefetch_step_ids_.begin(), prefetch_step_ids_.end(), step.step_id) != prefetch_step_ids_.end()) {
+    if (stepIsInFlight(step.step_id, active_step_ids_, prefetch_step_ids_)) {
         return false;
     }
     if (step.depends_on.empty()) {
+        return false;
+    }
+    // Its result would be dropped on arrival, and the step prefetched again.
+    if (!isPrefetchStillValid_unlocked(step)) {
         return false;
     }
 
@@ -344,12 +346,23 @@ void ExecutiveController::invalidatePrefetchForStep_unlocked(const std::string& 
 }
 
 void ExecutiveController::collectPrefetchResults_unlocked() {
+    const auto now = std::chrono::steady_clock::now();
     auto fut_it = prefetch_futures_.begin();
     auto id_it = prefetch_step_ids_.begin();
+    auto deadline_it = prefetch_deadlines_.begin();
 
     while (fut_it != prefetch_futures_.end()) {
-        if (fut_it->valid() && fut_it->wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            StepResult result;
+        const bool ready = fut_it->valid() && fut_it->wait_for(std::chrono::milliseconds(0)) ==
+                                                  std::future_status::ready;
+        if (!ready && now < *deadline_it) {
+            ++fut_it;
+            ++id_it;
+            ++deadline_it;
+            continue;
+        }
+
+        StepResult result;
+        if (ready) {
             try {
                 result = fut_it->get();
             } catch (const std::exception& e) {
@@ -357,31 +370,42 @@ void ExecutiveController::collectPrefetchResults_unlocked() {
                 result.success = false;
                 result.error_message = std::string("Prefetch future exception: ") + e.what();
             }
-
-            const PlanStep* step = findStepById_unlocked(result.step_id);
-            if (step && isPrefetchStillValid_unlocked(*step)) {
-                prefetch_cache_[result.step_id] = result;
-            }
-
-            fut_it = prefetch_futures_.erase(fut_it);
-            id_it = prefetch_step_ids_.erase(id_it);
         } else {
-            ++fut_it;
-            ++id_it;
+            // A timed-out step still runs to its end, which can be much later.
+            result.step_id = *id_it;
+            result.success = false;
+            result.error_message = "Prefetch exceeded the step timeout";
+            retired_step_futures_.push_back(std::move(*fut_it));
         }
+
+        const PlanStep* step = findStepById_unlocked(result.step_id);
+        if (step && isPrefetchStillValid_unlocked(*step)) {
+            prefetch_cache_[result.step_id] = result;
+        }
+
+        fut_it = prefetch_futures_.erase(fut_it);
+        id_it = prefetch_step_ids_.erase(id_it);
+        deadline_it = prefetch_deadlines_.erase(deadline_it);
     }
 }
 
 void ExecutiveController::retire_in_flight_work_unlocked() {
     reap_retired_work_unlocked();
-    for (auto* futures : {&active_step_futures_, &prefetch_futures_}) {
-        for (auto& fut : *futures) {
-            retired_step_futures_.push_back(std::move(fut));
-        }
-        futures->clear();
+    for (auto& fut : active_step_futures_) {
+        retired_step_futures_.push_back(std::move(fut));
     }
+    active_step_futures_.clear();
     active_step_ids_.clear();
+    retire_prefetch_unlocked();
+}
+
+void ExecutiveController::retire_prefetch_unlocked() {
+    for (auto& fut : prefetch_futures_) {
+        retired_step_futures_.push_back(std::move(fut));
+    }
+    prefetch_futures_.clear();
     prefetch_step_ids_.clear();
+    prefetch_deadlines_.clear();
     prefetch_cache_.clear();
 }
 
@@ -1748,9 +1772,9 @@ void ExecutiveController::decide_transition() {
         for (auto& step : current_plan_.steps) {
             if (step.status != StepStatus::PENDING) continue;
 
-            // Check if this step is already being executed
-            auto active_it = std::find(active_step_ids_.begin(), active_step_ids_.end(), step.step_id);
-            if (active_it != active_step_ids_.end()) continue;
+            // Already being executed, or waiting for its own prefetch (bounded by its deadline)
+            if (stepIsInFlight(step.step_id, active_step_ids_, prefetch_step_ids_))
+                continue;
 
             bool deps_met = true;
             for (const auto& dep_id : step.depends_on) {
@@ -1768,13 +1792,18 @@ void ExecutiveController::decide_transition() {
             }
 
             if (deps_met) {
-                if (prefetch_cache_.count(step.step_id) > 0) {
-                    step.status = StepStatus::RUNNING;
-                    step.started_at_ms = nowMs();
-                    prefetched_completions.push_back({step.step_id, prefetch_cache_.at(step.step_id)});
-                    prefetch_cache_.erase(step.step_id);
-                    ++retrieval_prefetch_hits_;
-                    continue;
+                if (const auto cached = prefetch_cache_.find(step.step_id);
+                    cached != prefetch_cache_.end()) {
+                    StepResult prefetched = std::move(cached->second);
+                    prefetch_cache_.erase(cached);
+                    if (prefetched.success) {
+                        step.status = StepStatus::RUNNING;
+                        step.started_at_ms = nowMs();
+                        prefetched_completions.push_back({step.step_id, std::move(prefetched)});
+                        ++retrieval_prefetch_hits_;
+                        continue;
+                    }
+                    // Only a success can stand in for the step. Otherwise it runs normally.
                 }
 
                 if (step.type == StepType::RETRIEVAL &&
@@ -1898,6 +1927,9 @@ void ExecutiveController::decide_transition() {
             std::lock_guard<std::mutex> lock(mutex_);
             prefetch_futures_.push_back(std::move(fut));
             prefetch_step_ids_.push_back(step.step_id);
+            prefetch_deadlines_.push_back(std::chrono::steady_clock::now() +
+                                          std::chrono::milliseconds(LlmTimeoutPolicy::stepTimeoutMs(
+                                              step.type, step.failure_policy.timeout_ms)));
         }
     }
 }
@@ -2111,6 +2143,9 @@ void ExecutiveController::handle_step_completion(const Thoth::StepResult& result
                 return;
             }
             revisions_count_++;
+            // The revision may have changed the query behind a step_id. Repeating a plain
+            // retrieval is harmless. Steps already dispatched keep running.
+            retire_prefetch_unlocked();
             current_plan_ = revised;
             // Preserve the original goal clock across revision plan replacement.
             if (preserved_goal_metrics.present) {

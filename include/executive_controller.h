@@ -378,6 +378,8 @@ protected:
      * matched by step_id, which independent plans share. Running work is not cancelled.
      */
     void retire_in_flight_work_unlocked();
+    /** Detach running prefetches and drop finished ones. Dispatched steps are not touched. */
+    void retire_prefetch_unlocked();
     /** Discard retired results that have finished. Never waits for a running one. */
     void reap_retired_work_unlocked();
     int maxParallelRetrieval_unlocked() const;
@@ -475,10 +477,16 @@ protected:
     std::vector<std::string> active_step_ids_;
 
     Config* config_ = nullptr;
+    /**
+     * Finished prefetches by step_id. A failed one stays until its step is dispatched, so
+     * that the step is not prefetched again. Dispatch then ignores it and runs the step.
+     */
     std::unordered_map<std::string, StepResult> prefetch_cache_;
     std::vector<std::future<StepResult>> prefetch_futures_;
     std::vector<std::string> prefetch_step_ids_;
-    /** Work of replaced plans. Its results are discarded; the destructor waits for it. */
+    /** When a step stops waiting for its prefetch: the step's own timeout from the start. */
+    std::vector<std::chrono::steady_clock::time_point> prefetch_deadlines_;
+    /** Replaced or overdue work. Its results are discarded; the destructor waits for it. */
     std::vector<std::future<StepResult>> retired_step_futures_;
     int retrieval_prefetch_hits_ = 0;
     /** Live-run latch after a recovery persist failure; resume may retry. */
