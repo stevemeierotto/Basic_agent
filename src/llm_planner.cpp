@@ -451,7 +451,6 @@ Plan LLMPlanner::create_plan(const std::string& goal,
     float strategy_similarity = 0.0f;
     bool strategy_injected = false;
     Thoth::ExperienceCapture::PlannerSelectionSnapshot selection;
-    GoalEmbedding accepted_goal;
 
     if (rag_ && rag_->engine && memory_) {
         auto goal_embedding = rag_->engine->embed(prompt_goal);
@@ -459,7 +458,6 @@ Plan LLMPlanner::create_plan(const std::string& goal,
         if (!rag_->engine->acceptsStoredEmbedding(goal_embedding)) {
             goal_embedding.clear();
         }
-        accepted_goal = {prompt_goal, goal_embedding};
         const std::string live_pin =
             goal_embedding.empty() ? std::string() : rag_->engine->makeCompatibilityId();
 
@@ -609,7 +607,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
             {{"goal", prompt_goal},
              {"continuation_bytes", prompt_metrics.continuation_bytes},
              {"core_exceeds_budget", true}});
-        save_plan(plan, accepted_goal);
+        save_plan(plan);
         return plan;
     }
 
@@ -650,7 +648,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
                   ? plan.intent_scaffold.value("disposition", "")
                   : ""},
              {"core_exceeds_budget", true}});
-        save_plan(plan, accepted_goal);
+        save_plan(plan);
         return plan;
     }
 
@@ -739,7 +737,7 @@ Plan LLMPlanner::create_plan(const std::string& goal,
               : ""},
          {"validation_reason", validation_reason}});
 
-    save_plan(plan, accepted_goal);
+    save_plan(plan);
     return plan;
 }
 
@@ -972,7 +970,7 @@ void LLMPlanner::logGeneration(const Thoth::GenerationOutcome& outcome,
     Thoth::GenerationCallLog::append(outcome, fields);
 }
 
-void LLMPlanner::save_plan(const Plan& plan, const GoalEmbedding& goal) {
+void LLMPlanner::save_plan(const Plan& plan) {
     if (!memory_) return;
 
     Memory::CognatePlanRecord rec;
@@ -983,17 +981,8 @@ void LLMPlanner::save_plan(const Plan& plan, const GoalEmbedding& goal) {
     rec.success_score = 0.0f;
     rec.created_at = plan.created_at_ms;
     rec.updated_at = plan.updated_at_ms;
-
-    if (rag_ && rag_->engine) {
-        const std::string goal_text = Thoth::cleanGoalForStorage(plan.goal);
-        const bool reuse = !goal.vector.empty() && goal.text == goal_text;
-        rec.embedding = reuse ? goal.vector : rag_->engine->embed(goal_text);
-        // Do not persist External→TfIdf fallback / wrong-dim vectors as cognate
-        // plan embeddings. Goal text and plan_json are still written.
-        if (!rag_->engine->acceptsStoredEmbedding(rec.embedding)) {
-            rec.embedding.clear();
-        }
-    }
+    // plans.embedding has no production reader. Leave it empty so the nullable
+    // column stores SQL NULL. Historical blobs remain readable.
 
     memory_->saveCognatePlan(rec);
 
