@@ -142,21 +142,21 @@ void beginInferenceAudit() {
     });
 }
 
-// Unparseable on purpose: Stage 2 and Stage 3.1 record a failed attempt, so
-// no assessment continuation can change terminal state or planner calls.
+// Unparseable on purpose: Stage 2 records a failed attempt, so no assessment
+// continuation can change terminal state or planner calls. Stage 3.1 skeleton
+// extraction is default-off and is not scripted here.
 std::vector<std::string> scriptExperienceCalls(int trajectories) {
     std::vector<std::string> expected;
     for (int i = 0; i < trajectories; ++i) {
         RobustnessMockResponses::push("robustness-scripted experience_eval: not evaluated");
-        RobustnessMockResponses::push("robustness-scripted experience_skeleton: not extracted");
         expected.push_back("experience_eval");
-        expected.push_back("experience_skeleton");
     }
     return expected;
 }
 
-// Trajectories reaching a FAILED/COMPLETED disposition (one Stage 2 + one
-// Stage 3.1 call each). Reflection successors get their own trajectory.
+// Trajectories reaching a FAILED/COMPLETED disposition (one Stage 2 call each).
+// Skeleton extraction stays default-off. Reflection successors get their own
+// trajectory.
 int experienceTrajectoriesFor(const std::string& caseId) {
     if (caseId == "C5-06") return 2;
     if (caseId == "C5-01" || caseId == "C5-07" || caseId == "C5-09" || caseId == "C5-10") {

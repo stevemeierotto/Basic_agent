@@ -4365,10 +4365,12 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
     }
     if (traj_id.empty()) return;
 
-    // EGAR Stage 3.1: separate skeleton extraction call. Independent of whether
-    // Stage 2 infer already succeeded or failed; interrupted extracts recover
-    // when no skeleton_extract / skeleton_extract_failed evidence_key exists.
-    {
+    // EGAR Stage 3.1: separate skeleton extraction call. Default OFF.
+    // Independent of whether Stage 2 infer already succeeded or failed;
+    // interrupted extracts recover when no skeleton_extract /
+    // skeleton_extract_failed evidence_key exists. Disabled runs omit the
+    // generateCall and do not record a success or failure marker.
+    if (config_ && config_->enable_skeleton_extraction) {
         auto loaded_for_skel = memory_->loadTrajectory(traj_id);
         if (loaded_for_skel) {
             nlohmann::json traj_skel;
@@ -4441,8 +4443,8 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
     }
 
     // EGAR Stage 3.2: provisional methodology extract. Default OFF. Independent
-    // of skeleton success; interrupted extracts recover when no
-    // methodology_extract / methodology_extract_failed evidence_key exists.
+    // of skeleton extraction and skeleton success; interrupted extracts recover
+    // when no methodology_extract / methodology_extract_failed evidence_key exists.
     // Isolated generation ceiling 1024 does not change Config::max_tokens.
     if (config_ && config_->enable_methodology_extraction) {
         auto loaded_for_method = memory_->loadTrajectory(traj_id);

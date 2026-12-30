@@ -124,9 +124,17 @@ public:
      */
     bool enable_in_plan_information_gap_recovery = false;
     /**
+     * EGAR Stage 3.1: reasoning skeleton extraction after Stage 2 evaluation
+     * (default OFF). Env: THOTH_SKELETON_EXTRACTION=1.
+     * Does not promote, inject, or enable production reuse. Historical
+     * capture.reasoning_skeletons remain readable when the flag is off.
+     */
+    bool enable_skeleton_extraction = false;
+    /**
      * EGAR Stage 3.2: provisional methodology extraction after skeleton capture
      * (default OFF). Env: THOTH_METHODOLOGY_EXTRACTION=1.
-     * Does not promote, inject, or enable production reuse.
+     * Independent of skeleton extraction. Does not promote, inject, or enable
+     * production reuse.
      */
     bool enable_methodology_extraction = false;
     /**
