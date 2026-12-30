@@ -132,6 +132,40 @@ int stepType(const nlohmann::json& step) {
     return -1;
 }
 
+bool sourceIntegrityFailed(const JsonlSourceLoad& load) {
+    return load.path_provided && (!load.file_available || load.skipped_malformed > 0);
+}
+
+const char* sourceIntegrityReason(const JsonlSourceLoad& load) {
+    if (load.path_provided && !load.file_available) {
+        return "source_unavailable";
+    }
+    if (load.skipped_malformed > 0) {
+        return "source_malformed";
+    }
+    return "";
+}
+
+nlohmann::json sourceLoadJson(const JsonlSourceLoad& load, bool loads_recorded) {
+    nlohmann::json out = nlohmann::json::object();
+    out["path"] = load.path;
+    out["path_provided"] = load.path_provided;
+    out["file_available"] = load.file_available;
+    out["skipped_malformed"] = load.skipped_malformed;
+    out["loaded_object_rows"] = load.loaded_object_rows;
+    out["complete_telemetry_established"] = false;
+    if (!loads_recorded) {
+        out["availability"] = "caller_supplied";
+    } else if (!load.path_provided) {
+        out["availability"] = "not_provided";
+    } else if (!load.file_available) {
+        out["availability"] = "unavailable";
+    } else {
+        out["availability"] = "available";
+    }
+    return out;
+}
+
 bool extractionDisabledEvidence(const nlohmann::json* capture, const char* mechanism) {
     if (!capture) {
         return false;
@@ -739,6 +773,25 @@ std::vector<nlohmann::json> loadJsonlReadOnly(const std::string& path, int* skip
     return rows;
 }
 
+static JsonlSourceLoad loadJsonlSource(const std::string& path, std::vector<nlohmann::json>& rows) {
+    JsonlSourceLoad load;
+    load.path = path;
+    if (path.empty()) {
+        return load;
+    }
+    load.path_provided = true;
+    std::ifstream in(path);
+    if (!in) {
+        return load;
+    }
+    load.file_available = true;
+    int skipped = 0;
+    rows = loadJsonlReadOnly(path, &skipped);
+    load.skipped_malformed = skipped;
+    load.loaded_object_rows = static_cast<int>(rows.size());
+    return load;
+}
+
 Sources loadSourcesReadOnly(const std::string& metrics_jsonl,
                             const std::string& generation_calls_jsonl,
                             const std::string& retrieval_diagnostics_jsonl,
@@ -746,14 +799,26 @@ Sources loadSourcesReadOnly(const std::string& metrics_jsonl,
                             const std::string& embedding_calls_jsonl) {
     Sources sources;
     sources.trajectories = trajectories;
-    sources.cognitive_metrics = loadJsonlReadOnly(metrics_jsonl);
-    sources.generation_calls = loadJsonlReadOnly(generation_calls_jsonl);
-    sources.retrieval_diagnostics = loadJsonlReadOnly(retrieval_diagnostics_jsonl);
-    sources.embedding_calls = loadJsonlReadOnly(embedding_calls_jsonl);
+    sources.trajectories_supplied = true;
+    sources.loads_recorded = true;
+    sources.cognitive_metrics_load = loadJsonlSource(metrics_jsonl, sources.cognitive_metrics);
+    sources.generation_calls_load =
+        loadJsonlSource(generation_calls_jsonl, sources.generation_calls);
+    sources.retrieval_diagnostics_load =
+        loadJsonlSource(retrieval_diagnostics_jsonl, sources.retrieval_diagnostics);
+    sources.embedding_calls_load = loadJsonlSource(embedding_calls_jsonl, sources.embedding_calls);
     return sources;
 }
 
 nlohmann::json project(const Sources& sources) {
+    const bool metrics_integrity_failed = sourceIntegrityFailed(sources.cognitive_metrics_load);
+    const bool generation_integrity_failed = sourceIntegrityFailed(sources.generation_calls_load);
+    const bool retrieval_integrity_failed = sourceIntegrityFailed(sources.retrieval_diagnostics_load);
+    const bool embedding_integrity_failed = sourceIntegrityFailed(sources.embedding_calls_load);
+    const char* metrics_integrity_reason = sourceIntegrityReason(sources.cognitive_metrics_load);
+    const char* generation_integrity_reason = sourceIntegrityReason(sources.generation_calls_load);
+    const char* embedding_integrity_reason = sourceIntegrityReason(sources.embedding_calls_load);
+
     std::unordered_map<std::string, AttemptBuild> attempts;
 
     auto ensure = [&](const std::string& plan_id) -> AttemptBuild& {
@@ -807,15 +872,19 @@ nlohmann::json project(const Sources& sources) {
     }
 
     std::unordered_set<std::string> seen_generation;
+    std::vector<nlohmann::json> unowned_generation_calls;
     for (const auto& call : sources.generation_calls) {
         if (!call.is_object()) continue;
         const std::string event = stringField(call, "event");
         if (!event.empty() && event != "GENERATION_CALL") continue;
-        const std::string plan_id = stringField(call, "plan_id");
-        if (plan_id.empty()) continue;
         std::string generation_id = stringField(call, "generation_id");
         if (generation_id.empty()) generation_id = call.dump();
         if (!seen_generation.insert(generation_id).second) continue;
+        const std::string plan_id = stringField(call, "plan_id");
+        if (plan_id.empty()) {
+            unowned_generation_calls.push_back(call);
+            continue;
+        }
         ensure(plan_id).generation_calls.push_back(call);
     }
 
@@ -836,13 +905,15 @@ nlohmann::json project(const Sources& sources) {
         ensure(plan_id).embedding_calls.push_back(call);
     }
 
-    for (const auto& row : sources.retrieval_diagnostics) {
-        if (!row.is_object()) continue;
-        const nlohmann::json* diag = objectField(row, "diagnostics");
-        const nlohmann::json& src = diag ? *diag : row;
-        const std::string plan_id = stringField(src, "plan_id");
-        if (plan_id.empty()) continue;
-        ensure(plan_id).retrieval_diagnostics.push_back(row);
+    if (!retrieval_integrity_failed) {
+        for (const auto& row : sources.retrieval_diagnostics) {
+            if (!row.is_object()) continue;
+            const nlohmann::json* diag = objectField(row, "diagnostics");
+            const nlohmann::json& src = diag ? *diag : row;
+            const std::string plan_id = stringField(src, "plan_id");
+            if (plan_id.empty()) continue;
+            ensure(plan_id).retrieval_diagnostics.push_back(row);
+        }
     }
 
     nlohmann::json attempt_json = nlohmann::json::array();
@@ -935,7 +1006,7 @@ nlohmann::json project(const Sources& sources) {
         life["lineage_complete_implies_complete_computational_measurements"] = false;
         if (terminal_metrics_partial) {
             retrieval["reason"] = "metrics_partial";
-        } else if (issue.empty() && terminal_build.has_metrics
+        } else if (!metrics_integrity_failed && issue.empty() && terminal_build.has_metrics
             && terminal_build.metrics.contains("retrieved_chunk_count")
             && terminal_build.metrics["retrieved_chunk_count"].is_number_integer()) {
             retrieval = measuredInt(terminal_build.metrics["retrieved_chunk_count"].get<int>());
@@ -947,7 +1018,11 @@ nlohmann::json project(const Sources& sources) {
             bool complete = true;
             for (const auto& id : chain) {
                 const auto& del = projected[id]["retrieval_delivery"]["retrieved_chunk_count"];
-                if (del.value("state", "") == kMeasured) {
+                const std::string source =
+                    projected[id]["retrieval_delivery"].value("retrieved_chunk_count_source", "");
+                const bool metrics_dependent = source == "cognitive_metrics";
+                if (del.value("state", "") == kMeasured
+                    && !(metrics_integrity_failed && metrics_dependent)) {
                     any = true;
                     sum += del.value("value", 0);
                 } else {
@@ -957,6 +1032,8 @@ nlohmann::json project(const Sources& sources) {
             if (any && complete) {
                 retrieval = measuredInt(sum);
                 retrieval["source"] = "sum_plan_attempt_retrievals";
+            } else if (metrics_integrity_failed) {
+                retrieval["reason"] = metrics_integrity_reason;
             }
         } else {
             retrieval["reason"] = "lineage_incomplete_or_ambiguous";
@@ -975,8 +1052,12 @@ nlohmann::json project(const Sources& sources) {
                 generation_complete = false;
             }
         }
-        if (any_generation && generation_complete && issue.empty()) {
+        if (generation_integrity_failed) {
+            life["generation_call_count"] = observation(kUnmeasured);
+            life["generation_call_count"]["reason"] = generation_integrity_reason;
+        } else if (any_generation && generation_complete && issue.empty()) {
             life["generation_call_count"] = measuredInt(generation_calls);
+            life["generation_call_count"]["complete_total"] = false;
         } else {
             life["generation_call_count"] = observation(kUnmeasured);
         }
@@ -1004,7 +1085,10 @@ nlohmann::json project(const Sources& sources) {
         life["complete_embedding_request_count"]["reason"] = "completeness_not_established";
         life["embedding_wall_clock_ms"] = observation(kUnmeasured);
         life["embedding_wall_clock_ms"]["reason"] = "summed_request_duration_is_not_wall_clock";
-        if (any_embedding && embedding_observed_complete && issue.empty()) {
+        if (embedding_integrity_failed) {
+            life["observed_embedding_request_count"] = observation(kUnmeasured);
+            life["observed_embedding_request_count"]["reason"] = embedding_integrity_reason;
+        } else if (any_embedding && embedding_observed_complete && issue.empty()) {
             life["observed_embedding_request_count"] = measuredInt(embedding_requests);
             life["observed_embedding_request_count"]["complete_total"] = false;
         } else {
@@ -1013,7 +1097,11 @@ nlohmann::json project(const Sources& sources) {
 
         nlohmann::json tokens = observation(kUnmeasured);
         nlohmann::json computational = observation(kUnmeasured);
-        if (terminal_metrics_partial) {
+        life["telemetry_completeness_established"] = false;
+        if (metrics_integrity_failed) {
+            tokens["reason"] = metrics_integrity_reason;
+            computational["reason"] = metrics_integrity_reason;
+        } else if (terminal_metrics_partial) {
             tokens["reason"] = "metrics_partial";
             computational["reason"] = "metrics_partial";
         } else if (issue.empty() && terminal_build.has_metrics) {
@@ -1024,6 +1112,7 @@ nlohmann::json project(const Sources& sources) {
                 && retrieval.value("state", "") == kMeasured) {
                 computational = observation(kMeasured);
                 computational["reason"] = "terminal_metrics_complete";
+                computational["telemetry_completeness_established"] = false;
             } else {
                 computational["reason"] = "computational_fields_incomplete";
             }
@@ -1057,16 +1146,43 @@ nlohmann::json project(const Sources& sources) {
     unowned["reason"] = "missing_plan_id";
     unowned["attached_to_active_plan"] = false;
 
+    nlohmann::json unowned_generation = nlohmann::json::object();
+    if (unowned_generation_calls.empty()) {
+        unowned_generation["observed_call_count"] = observation(kUnmeasured);
+    } else {
+        unowned_generation["observed_call_count"] =
+            measuredInt(static_cast<int>(unowned_generation_calls.size()));
+    }
+    unowned_generation["reason"] = "missing_plan_id";
+    unowned_generation["attached_to_active_plan"] = false;
+
+    nlohmann::json source_status = {
+        {"loads_recorded", sources.loads_recorded},
+        {"trajectories_supplied", sources.trajectories_supplied || !sources.loads_recorded},
+        {"cognitive_metrics",
+         sourceLoadJson(sources.cognitive_metrics_load, sources.loads_recorded)},
+        {"generation_calls",
+         sourceLoadJson(sources.generation_calls_load, sources.loads_recorded)},
+        {"retrieval_diagnostics",
+         sourceLoadJson(sources.retrieval_diagnostics_load, sources.loads_recorded)},
+        {"embedding_calls",
+         sourceLoadJson(sources.embedding_calls_load, sources.loads_recorded)},
+        {"clean_source_establishes_telemetry_completeness", false},
+    };
+
     return nlohmann::json{
         {"schema", "thoth.lifecycle_observation.f1"},
         {"runtime_cognition_depends_on_projection", false},
+        {"sources", source_status},
         {"attempts", attempt_json},
         {"lifecycles", lifecycles},
         {"unowned_embedding_requests", unowned},
+        {"unowned_generation_calls", unowned_generation},
         {"measurement_limitations",
          nlohmann::json::array({"pre_plan_goal_embedding_unowned",
                                 "observed_embedding_counts_are_not_complete_totals",
-                                "summed_embedding_request_duration_is_not_wall_clock"})},
+                                "summed_embedding_request_duration_is_not_wall_clock",
+                                "clean_jsonl_source_does_not_establish_telemetry_completeness"})},
     };
 }
 
