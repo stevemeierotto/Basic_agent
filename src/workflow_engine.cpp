@@ -19,6 +19,7 @@
 #include "../include/runtime_latency_config.h"
 #include "../include/generation_budget.h"
 #include "../include/generation_call_log.h"
+#include "../include/embedding_call.h"
 #include "../include/goal_text_utils.h"
 #include "../include/fixed_evidence_containment.h"
 #include "../include/alp_sha256.h"
@@ -1166,6 +1167,12 @@ WorkflowEngine::WorkflowEngine(
 StepResult WorkflowEngine::executeStep(const PlanStep& step,
                                        const std::string& planId,
                                        const StepExecutionContext& context) {
+    Thoth::EmbeddingOwnerContext owner;
+    owner.plan_id = planId;
+    owner.session_id = context.session_id;
+    owner.task_id = context.task_id;
+    Thoth::EmbeddingOwnerScope ownerScope(owner);
+
     StepResult result;
     result.step_id = step.step_id;
     int64_t startTime = nowMs();

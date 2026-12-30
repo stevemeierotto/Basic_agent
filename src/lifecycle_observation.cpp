@@ -256,6 +256,7 @@ struct AttemptBuild {
     bool has_metrics = false;
     std::vector<nlohmann::json> generation_calls;
     std::vector<nlohmann::json> retrieval_diagnostics;
+    std::vector<nlohmann::json> embedding_calls;
     bool duplicate_trajectory = false;
     bool duplicate_metrics = false;
 };
@@ -274,11 +275,13 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
         {"cognitive_metrics", attempt.has_metrics},
         {"generation_calls", !attempt.generation_calls.empty()},
         {"retrieval_diagnostics", !attempt.retrieval_diagnostics.empty()},
+        {"embedding_calls", !attempt.embedding_calls.empty()},
     };
     nlohmann::json missing = nlohmann::json::array();
     if (!attempt.has_trajectory) missing.push_back("trajectory");
     if (!attempt.has_metrics) missing.push_back("cognitive_metrics");
     if (attempt.generation_calls.empty()) missing.push_back("generation_calls");
+    if (attempt.embedding_calls.empty()) missing.push_back("embedding_calls");
     joins["missing"] = missing;
     out["joins"] = joins;
 
@@ -592,6 +595,77 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     }
     out["generation"] = generation;
 
+    nlohmann::json embedding = nlohmann::json::object();
+    embedding["complete_request_count"] = observation(kUnmeasured);
+    embedding["complete_request_count"]["reason"] = attempt.embedding_calls.empty()
+        ? "missing_embedding_telemetry"
+        : "completeness_not_established";
+    embedding["wall_clock_ms"] = observation(kUnmeasured);
+    embedding["wall_clock_ms"]["reason"] = "summed_request_duration_is_not_wall_clock";
+    if (attempt.embedding_calls.empty()) {
+        embedding["observed_request_count"] = observation(kUnmeasured);
+        embedding["observed_usable_output_count"] = observation(kUnmeasured);
+        embedding["observed_provider_failure_count"] = observation(kUnmeasured);
+        embedding["observed_unusable_output_count"] = observation(kUnmeasured);
+        embedding["observed_fallback_count"] = observation(kUnmeasured);
+        embedding["observed_sum_elapsed_ms"] = observation(kUnmeasured);
+        embedding["observed_input_count"] = observation(kUnmeasured);
+    } else {
+        std::unordered_set<std::string> seen;
+        int unique_requests = 0;
+        int usable = 0;
+        int provider_failures = 0;
+        int unusable = 0;
+        int fallbacks = 0;
+        int inputs = 0;
+        std::int64_t elapsed = 0;
+        bool elapsed_complete = true;
+        for (const auto& call : attempt.embedding_calls) {
+            std::string id = stringField(call, "request_id");
+            if (id.empty()) {
+                id = call.dump();
+            }
+            if (!seen.insert(id).second) {
+                continue;
+            }
+            ++unique_requests;
+            if (call.contains("input_count") && call["input_count"].is_number_integer()) {
+                inputs += call["input_count"].get<int>();
+            }
+            if (call.contains("provider_ok") && call["provider_ok"].is_boolean()
+                && !call["provider_ok"].get<bool>()) {
+                ++provider_failures;
+            }
+            if (call.contains("output_usable") && call["output_usable"].is_boolean()) {
+                if (call["output_usable"].get<bool>()) {
+                    ++usable;
+                } else {
+                    ++unusable;
+                }
+            }
+            if (call.contains("fallback_used") && call["fallback_used"].is_boolean()
+                && call["fallback_used"].get<bool>()) {
+                ++fallbacks;
+            }
+            if (call.contains("elapsed_ms") && call["elapsed_ms"].is_number_integer()) {
+                elapsed += call["elapsed_ms"].get<std::int64_t>();
+            } else {
+                elapsed_complete = false;
+            }
+        }
+        embedding["observed_request_count"] = measuredInt(unique_requests);
+        embedding["observed_usable_output_count"] = measuredInt(usable);
+        embedding["observed_provider_failure_count"] = measuredInt(provider_failures);
+        embedding["observed_unusable_output_count"] = measuredInt(unusable);
+        embedding["observed_fallback_count"] = measuredInt(fallbacks);
+        embedding["observed_input_count"] = measuredInt(inputs);
+        embedding["observed_sum_elapsed_ms"] =
+            elapsed_complete ? measuredNumber(static_cast<double>(elapsed))
+                             : observation(kUnmeasured);
+        embedding["observed_counts_are_complete_totals"] = false;
+    }
+    out["embedding"] = embedding;
+
     nlohmann::json cost = observation(kUnmeasured);
     if (attempt.has_metrics) {
         const bool partial = boolField(attempt.metrics, "metrics_partial");
@@ -668,12 +742,14 @@ std::vector<nlohmann::json> loadJsonlReadOnly(const std::string& path, int* skip
 Sources loadSourcesReadOnly(const std::string& metrics_jsonl,
                             const std::string& generation_calls_jsonl,
                             const std::string& retrieval_diagnostics_jsonl,
-                            const std::vector<nlohmann::json>& trajectories) {
+                            const std::vector<nlohmann::json>& trajectories,
+                            const std::string& embedding_calls_jsonl) {
     Sources sources;
     sources.trajectories = trajectories;
     sources.cognitive_metrics = loadJsonlReadOnly(metrics_jsonl);
     sources.generation_calls = loadJsonlReadOnly(generation_calls_jsonl);
     sources.retrieval_diagnostics = loadJsonlReadOnly(retrieval_diagnostics_jsonl);
+    sources.embedding_calls = loadJsonlReadOnly(embedding_calls_jsonl);
     return sources;
 }
 
@@ -733,12 +809,31 @@ nlohmann::json project(const Sources& sources) {
     std::unordered_set<std::string> seen_generation;
     for (const auto& call : sources.generation_calls) {
         if (!call.is_object()) continue;
+        const std::string event = stringField(call, "event");
+        if (!event.empty() && event != "GENERATION_CALL") continue;
         const std::string plan_id = stringField(call, "plan_id");
         if (plan_id.empty()) continue;
         std::string generation_id = stringField(call, "generation_id");
         if (generation_id.empty()) generation_id = call.dump();
         if (!seen_generation.insert(generation_id).second) continue;
         ensure(plan_id).generation_calls.push_back(call);
+    }
+
+    std::unordered_set<std::string> seen_embedding;
+    std::vector<nlohmann::json> unowned_embedding_calls;
+    for (const auto& call : sources.embedding_calls) {
+        if (!call.is_object()) continue;
+        const std::string event = stringField(call, "event");
+        if (!event.empty() && event != "EMBEDDING_REQUEST") continue;
+        std::string request_id = stringField(call, "request_id");
+        if (request_id.empty()) request_id = call.dump();
+        if (!seen_embedding.insert(request_id).second) continue;
+        const std::string plan_id = stringField(call, "plan_id");
+        if (plan_id.empty()) {
+            unowned_embedding_calls.push_back(call);
+            continue;
+        }
+        ensure(plan_id).embedding_calls.push_back(call);
     }
 
     for (const auto& row : sources.retrieval_diagnostics) {
@@ -886,6 +981,36 @@ nlohmann::json project(const Sources& sources) {
             life["generation_call_count"] = observation(kUnmeasured);
         }
 
+        int embedding_requests = 0;
+        bool embedding_observed_complete = true;
+        bool any_embedding = false;
+        std::unordered_set<std::string> lifecycle_request_ids;
+        for (const auto& id : chain) {
+            const auto& observed = projected[id]["embedding"]["observed_request_count"];
+            if (observed.value("state", "") == kMeasured) {
+                any_embedding = true;
+                for (const auto& call : attempts[id].embedding_calls) {
+                    std::string request_id = stringField(call, "request_id");
+                    if (request_id.empty()) request_id = call.dump();
+                    if (lifecycle_request_ids.insert(request_id).second) {
+                        ++embedding_requests;
+                    }
+                }
+            } else {
+                embedding_observed_complete = false;
+            }
+        }
+        life["complete_embedding_request_count"] = observation(kUnmeasured);
+        life["complete_embedding_request_count"]["reason"] = "completeness_not_established";
+        life["embedding_wall_clock_ms"] = observation(kUnmeasured);
+        life["embedding_wall_clock_ms"]["reason"] = "summed_request_duration_is_not_wall_clock";
+        if (any_embedding && embedding_observed_complete && issue.empty()) {
+            life["observed_embedding_request_count"] = measuredInt(embedding_requests);
+            life["observed_embedding_request_count"]["complete_total"] = false;
+        } else {
+            life["observed_embedding_request_count"] = observation(kUnmeasured);
+        }
+
         nlohmann::json tokens = observation(kUnmeasured);
         nlohmann::json computational = observation(kUnmeasured);
         if (terminal_metrics_partial) {
@@ -923,11 +1048,25 @@ nlohmann::json project(const Sources& sources) {
         attempt_json.push_back(entry.second);
     }
 
+    nlohmann::json unowned = nlohmann::json::object();
+    if (unowned_embedding_calls.empty()) {
+        unowned["observed_request_count"] = observation(kUnmeasured);
+    } else {
+        unowned["observed_request_count"] = measuredInt(static_cast<int>(unowned_embedding_calls.size()));
+    }
+    unowned["reason"] = "missing_plan_id";
+    unowned["attached_to_active_plan"] = false;
+
     return nlohmann::json{
         {"schema", "thoth.lifecycle_observation.f1"},
         {"runtime_cognition_depends_on_projection", false},
         {"attempts", attempt_json},
         {"lifecycles", lifecycles},
+        {"unowned_embedding_requests", unowned},
+        {"measurement_limitations",
+         nlohmann::json::array({"pre_plan_goal_embedding_unowned",
+                                "observed_embedding_counts_are_not_complete_totals",
+                                "summed_embedding_request_duration_is_not_wall_clock"})},
     };
 }
 

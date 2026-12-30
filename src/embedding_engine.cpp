@@ -1,5 +1,7 @@
 #include "../include/embedding_engine.h"
 #include "../include/config.h"
+#include "../include/embedding_call.h"
+#include "../include/embedding_call_log.h"
 #include "../include/inference_client.h"
 #include "../include/inference_endpoint.h"
 #include "../include/utf8_text.h"
@@ -7,6 +9,7 @@
 #include <cmath>
 #include <numeric>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -29,6 +32,47 @@ void logEmbedFailure(const Thoth::InferenceClient* client,
         std::cerr << ": " << error;
     }
     std::cerr << '\n';
+}
+
+bool batchOutputUsable(const Thoth::InferenceEmbedResult& embedded,
+                       std::size_t input_count,
+                       int expected_dim) {
+    if (!embedded.ok || embedded.embeddings.size() != input_count) {
+        return false;
+    }
+    for (const auto& vec : embedded.embeddings) {
+        if (static_cast<int>(vec.size()) != expected_dim) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool singleOutputUsable(const Thoth::InferenceEmbedResult& embedded, int expected_dim) {
+    return embedded.ok && !embedded.embeddings.empty()
+           && static_cast<int>(embedded.embeddings.front().size()) == expected_dim;
+}
+
+void recordProviderEmbedRequest(int input_count,
+                                const Thoth::InferenceEmbedResult& embedded,
+                                std::int64_t elapsed_ms,
+                                bool output_usable,
+                                bool fallback_used) {
+    try {
+        Thoth::EmbeddingRequestRecord record;
+        record.request_id = Thoth::makeEmbeddingRequestId();
+        record.input_count = input_count;
+        record.provider_ok = embedded.ok;
+        record.provider_error = embedded.error;
+        record.elapsed_ms = elapsed_ms;
+        record.output_usable = output_usable;
+        record.fallback_used = fallback_used;
+        record.method = "External";
+        record.owner = Thoth::currentEmbeddingOwner();
+        (void)Thoth::EmbeddingCallLog::append(record);
+    } catch (...) {
+        // Telemetry must not change embedding results or fallback.
+    }
 }
 
 } // namespace
@@ -168,7 +212,19 @@ std::vector<std::vector<float>> EmbeddingEngine::embedBatch(const std::vector<st
         request.model = model;
         request.inputs = microBatch;
 
+        const auto started = std::chrono::steady_clock::now();
         const auto embedded = client->embed(request);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count();
+        const bool size_ok = embedded.ok && embedded.embeddings.size() == microBatch.size();
+        const bool output_usable = batchOutputUsable(embedded, microBatch.size(), expected_dim);
+        const bool fallback_used = !size_ok && !embedStrictModeEnabled();
+        recordProviderEmbedRequest(static_cast<int>(microBatch.size()),
+                                   embedded,
+                                   elapsed_ms,
+                                   output_usable,
+                                   fallback_used);
         if (embedded.ok && embedded.embeddings.size() == microBatch.size()) {
             for (const auto& vec : embedded.embeddings) {
                 if (static_cast<int>(vec.size()) != expected_dim) {
@@ -272,7 +328,15 @@ std::vector<float> EmbeddingEngine::embedExternal(const std::string& text) {
     request.model = getModelName();
     request.inputs = {safeText};
 
+    const auto started = std::chrono::steady_clock::now();
     const auto embedded = client->embed(request);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    const int expected_dim = getDimension();
+    const bool output_usable = singleOutputUsable(embedded, expected_dim);
+    const bool fallback_used = !output_usable && !embedStrictModeEnabled();
+    recordProviderEmbedRequest(1, embedded, elapsed_ms, output_usable, fallback_used);
     if (embedded.ok && !embedded.embeddings.empty()) {
         const auto& vec = embedded.embeddings.front();
         if (static_cast<int>(vec.size()) != getDimension()) {

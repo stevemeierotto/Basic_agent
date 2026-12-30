@@ -12,6 +12,7 @@
 #include "../include/evaluate_intent_scaffold.h"
 #include "../include/generation_budget.h"
 #include "../include/generation_call_log.h"
+#include "../include/embedding_call.h"
 #include "../include/logger.h"
 #include "../include/plan_parser.h"
 #include "../include/plan_validator.h"
@@ -437,6 +438,18 @@ Plan LLMPlanner::create_plan(const std::string& goal,
     plan.created_at_ms = nowMs();
     plan.updated_at_ms = plan.created_at_ms;
     plan.status = PlanStatus::ACTIVE;
+
+    Thoth::EmbeddingOwnerContext embedOwner;
+    embedOwner.plan_id = plan.plan_id;
+    const Thoth::GenerationCallContext generationOwner = Thoth::GenerationCallScope::current();
+    embedOwner.session_id = generationOwner.session_id;
+    embedOwner.task_id = generationOwner.task_id;
+    if (embedOwner.session_id.empty() && embedOwner.task_id.empty()) {
+        const Thoth::EmbeddingOwnerContext existing = Thoth::EmbeddingOwnerScope::current();
+        embedOwner.session_id = existing.session_id;
+        embedOwner.task_id = existing.task_id;
+    }
+    Thoth::EmbeddingOwnerScope embedOwnerScope(embedOwner);
 
     if (!prompt_factory_ || !llm_) {
         plan.status = PlanStatus::FAILED;

@@ -33,11 +33,15 @@ struct Sources {
     std::vector<nlohmann::json> cognitive_metrics;
     std::vector<nlohmann::json> generation_calls;
     std::vector<nlohmann::json> retrieval_diagnostics;
+    std::vector<nlohmann::json> embedding_calls;
 };
 
 /**
  * Project already-loaded records. Does not write files, memory, or scores.
- * Duplicate metrics_id / generation_id / plan_id rows are collapsed.
+ * Duplicate metrics_id / generation_id / request_id / plan_id rows are collapsed.
+ * Embedding request counts are observed from owned log rows. Complete totals stay
+ * unmeasured unless completeness is established. Summed request duration is not
+ * wall-clock time. Unowned rows are not attached to the currently active plan.
  */
 nlohmann::json project(const Sources& sources);
 
@@ -48,7 +52,8 @@ std::vector<nlohmann::json> loadJsonlReadOnly(const std::string& path,
 Sources loadSourcesReadOnly(const std::string& metrics_jsonl,
                             const std::string& generation_calls_jsonl,
                             const std::string& retrieval_diagnostics_jsonl,
-                            const std::vector<nlohmann::json>& trajectories);
+                            const std::vector<nlohmann::json>& trajectories,
+                            const std::string& embedding_calls_jsonl = {});
 
 std::string planIdFromTrajectory(const nlohmann::json& trajectory);
 std::string trajectoryIdForPlan(const std::string& plan_id);

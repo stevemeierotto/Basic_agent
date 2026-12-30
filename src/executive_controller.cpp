@@ -16,6 +16,7 @@
 #include "../include/fixed_evidence_containment.h"
 #include "../include/fixed_plan_run.h"
 #include "../include/generation_call.h"
+#include "../include/embedding_call.h"
 #include "../include/llm_interface.h"
 #include "../include/llm_planner.h"
 #include "../include/logger.h"
@@ -674,7 +675,15 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
     std::vector<EmbeddingFailureNotice> embedding_failures;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        update_goal_embedding_unlocked(goal, &embedding_failures);
+        {
+            // plan_id does not exist yet. Leave it empty rather than attaching
+            // this request to a later plan by assumption.
+            Thoth::EmbeddingOwnerContext prePlanOwner;
+            prePlanOwner.session_id = session_id_;
+            prePlanOwner.task_id = mtcp_task_id_;
+            Thoth::EmbeddingOwnerScope prePlanScope(prePlanOwner);
+            update_goal_embedding_unlocked(goal, &embedding_failures);
+        }
 
         if (fixed_experimental_plan != nullptr) {
             // Experimental path: reuse the supplied plan object. Do not call
@@ -748,7 +757,14 @@ std::string ExecutiveController::execute_goal(const std::string& goal,
             current_trajectory_.capture_present = true;
         }
 
-        refresh_goal_state_embeddings_unlocked(&embedding_failures);
+        {
+            Thoth::EmbeddingOwnerContext planOwner;
+            planOwner.plan_id = current_plan_.plan_id;
+            planOwner.session_id = session_id_;
+            planOwner.task_id = mtcp_task_id_;
+            Thoth::EmbeddingOwnerScope planScope(planOwner);
+            refresh_goal_state_embeddings_unlocked(&embedding_failures);
+        }
         persist_current_plan_unlocked();
 
         fixed_evidence_roots_ = fixed_evidence_roots;
@@ -977,8 +993,15 @@ void ExecutiveController::resume_from_plan(const Plan& plan) {
             failClosed = reconcileOrphanedRunningSteps_unlocked(requeued, failureMetadata);
         }
 
-        update_goal_embedding_unlocked(current_plan_.goal, &embedding_failures);
-        refresh_goal_state_embeddings_unlocked(&embedding_failures);
+        {
+            Thoth::EmbeddingOwnerContext resumeOwner;
+            resumeOwner.plan_id = current_plan_.plan_id;
+            resumeOwner.session_id = session_id_;
+            resumeOwner.task_id = mtcp_task_id_;
+            Thoth::EmbeddingOwnerScope resumeScope(resumeOwner);
+            update_goal_embedding_unlocked(current_plan_.goal, &embedding_failures);
+            refresh_goal_state_embeddings_unlocked(&embedding_failures);
+        }
         if (current_plan_.working_trajectory_present) {
             current_trajectory_ = Trajectory::from_json(current_plan_.working_trajectory);
             revisions_count_ = current_plan_.working_revisions_count;
@@ -1514,6 +1537,15 @@ void ExecutiveController::run_loop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
         }
+
+        Thoth::EmbeddingOwnerContext loopOwner;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loopOwner.plan_id = current_plan_.plan_id;
+            loopOwner.session_id = session_id_;
+            loopOwner.task_id = mtcp_task_id_;
+        }
+        Thoth::EmbeddingOwnerScope loopScope(loopOwner);
 
         evaluate_state();
         
@@ -3993,6 +4025,11 @@ void ExecutiveController::update_goal_embedding(const std::string& goal) {
     std::vector<EmbeddingFailureNotice> failures;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        Thoth::EmbeddingOwnerContext owner;
+        owner.plan_id = current_plan_.plan_id;
+        owner.session_id = session_id_;
+        owner.task_id = mtcp_task_id_;
+        Thoth::EmbeddingOwnerScope ownerScope(owner);
         update_goal_embedding_unlocked(goal, &failures);
     }
     emit_embedding_failure_events(failures);
@@ -4043,6 +4080,11 @@ void ExecutiveController::update_current_embedding() {
     std::vector<EmbeddingFailureNotice> failures;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        Thoth::EmbeddingOwnerContext owner;
+        owner.plan_id = current_plan_.plan_id;
+        owner.session_id = session_id_;
+        owner.task_id = mtcp_task_id_;
+        Thoth::EmbeddingOwnerScope ownerScope(owner);
         update_current_embedding_unlocked(&failures);
     }
     emit_embedding_failure_events(failures);
@@ -4119,6 +4161,11 @@ void ExecutiveController::refresh_goal_state_embeddings_unlocked(
 
 void ExecutiveController::update_trajectory_embedding() {
     std::lock_guard<std::mutex> lock(mutex_);
+    Thoth::EmbeddingOwnerContext owner;
+    owner.plan_id = current_plan_.plan_id;
+    owner.session_id = session_id_;
+    owner.task_id = mtcp_task_id_;
+    Thoth::EmbeddingOwnerScope ownerScope(owner);
     update_trajectory_embedding_unlocked();
 }
 
