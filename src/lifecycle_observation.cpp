@@ -1,0 +1,827 @@
+/*
+ * Copyright (c) 2026 Steve Meierotto
+ *
+ * Thoth — F.1 read-only lifecycle observation projection
+ *
+ * Licensed under the MIT License (see LICENSE in project root)
+ */
+#include "../include/lifecycle_observation.h"
+
+#include "../include/plan.h"
+
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace Thoth {
+namespace LifecycleObservation {
+namespace {
+
+std::string stringField(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_string()) {
+        return {};
+    }
+    return obj[key].get<std::string>();
+}
+
+bool boolField(const nlohmann::json& obj, const char* key, bool fallback = false) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_boolean()) {
+        return fallback;
+    }
+    return obj[key].get<bool>();
+}
+
+nlohmann::json observation(const char* state) {
+    return nlohmann::json{{"state", state}};
+}
+
+nlohmann::json measuredBool(bool value) {
+    return nlohmann::json{{"state", kMeasured}, {"value", value}};
+}
+
+nlohmann::json measuredNumber(double value) {
+    return nlohmann::json{{"state", kMeasured}, {"value", value}};
+}
+
+nlohmann::json measuredInt(int value) {
+    return nlohmann::json{{"state", kMeasured}, {"value", value}};
+}
+
+std::string stripTrajPrefix(const std::string& trajectory_id) {
+    static const std::string kPrefix = "traj-";
+    if (trajectory_id.rfind(kPrefix, 0) == 0) {
+        return trajectory_id.substr(kPrefix.size());
+    }
+    return trajectory_id;
+}
+
+const nlohmann::json* objectField(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_object()) {
+        return nullptr;
+    }
+    return &obj[key];
+}
+
+nlohmann::json stepResultObject(const nlohmann::json& step) {
+    if (!step.is_object() || !step.contains("result")) {
+        return nlohmann::json::object();
+    }
+    const auto& result = step["result"];
+    if (result.is_object() && result.contains("data") && result["data"].is_object()
+        && !result.contains("included_evidence") && !result.contains("retrieved_chunk_count")) {
+        return result["data"];
+    }
+    return result.is_object() ? result : nlohmann::json::object();
+}
+
+int stepType(const nlohmann::json& step) {
+    if (step.is_object() && step.contains("type") && step["type"].is_number_integer()) {
+        return step["type"].get<int>();
+    }
+    return -1;
+}
+
+bool extractionDisabledEvidence(const nlohmann::json* capture, const char* mechanism) {
+    if (!capture) {
+        return false;
+    }
+    const std::string enabled_key = std::string(mechanism) + "_extraction_enabled";
+    if (capture->contains(enabled_key) && (*capture)[enabled_key].is_boolean()
+        && !(*capture)[enabled_key].get<bool>()) {
+        return true;
+    }
+    const std::string object_key = std::string(mechanism) + "_extraction";
+    if (const auto* obj = objectField(*capture, object_key.c_str())) {
+        if (obj->contains("enabled") && (*obj)["enabled"].is_boolean()
+            && !(*obj)["enabled"].get<bool>()) {
+            return true;
+        }
+        const std::string status = stringField(*obj, "status");
+        if (status == "disabled" || status == "skipped_disabled") {
+            return true;
+        }
+    }
+    const std::string record_key =
+        std::string(mechanism) == "skeleton" ? "reasoning_skeletons" : "methodologies";
+    if (const auto* record = objectField(*capture, record_key.c_str())) {
+        const std::string status = stringField(*record, "status");
+        if (status == "disabled" || status == "skipped_disabled") {
+            return true;
+        }
+    }
+    return false;
+}
+
+nlohmann::json projectExtraction(const nlohmann::json* capture,
+                                 bool has_trajectory,
+                                 const char* mechanism,
+                                 const char* record_key) {
+    if (!has_trajectory || !capture) {
+        nlohmann::json out = observation(kUnmeasured);
+        out["reason"] = "extraction_record_absent";
+        return out;
+    }
+    if (capture->contains(record_key)) {
+        nlohmann::json out = observation(kMeasured);
+        const auto& record = (*capture)[record_key];
+        if (record.is_object()) {
+            out["status"] = stringField(record, "status");
+        }
+        return out;
+    }
+    if (extractionDisabledEvidence(capture, mechanism)) {
+        nlohmann::json out = observation(kInapplicable);
+        out["reason"] = "extraction_disabled_evidence";
+        return out;
+    }
+    nlohmann::json out = observation(kUnmeasured);
+    out["reason"] = "extraction_record_absent";
+    return out;
+}
+
+bool historyHasPrefix(const nlohmann::json& evaluation, const std::string& prefix) {
+    if (!evaluation.is_object() || !evaluation.contains("history")
+        || !evaluation["history"].is_array()) {
+        return false;
+    }
+    for (const auto& entry : evaluation["history"]) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        const std::string key = stringField(entry, "evidence_key");
+        if (key.rfind(prefix, 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+nlohmann::json projectAxis(const nlohmann::json* evaluation, const char* axis_name) {
+    nlohmann::json out = observation(kUnmeasured);
+    out["axis"] = axis_name;
+    if (!evaluation) {
+        return out;
+    }
+    const nlohmann::json* axis = objectField(*evaluation, axis_name);
+    if (!axis) {
+        return out;
+    }
+    const std::string status = stringField(*axis, "status");
+    const std::string polarity = stringField(*axis, "polarity");
+    out["status"] = status;
+    out["polarity"] = polarity.empty() ? "unknown" : polarity;
+    if (status.empty() || status == "unevaluated" || polarity.empty() || polarity == "unknown") {
+        out["state"] = kUnknown;
+        return out;
+    }
+    if (polarity == "positive" || polarity == "negative" || polarity == "mixed") {
+        out["state"] = kMeasured;
+        return out;
+    }
+    out["state"] = kUnknown;
+    return out;
+}
+
+std::string planStatusName(int status) {
+    switch (static_cast<PlanStatus>(status)) {
+        case PlanStatus::ACTIVE:
+            return "active";
+        case PlanStatus::COMPLETED:
+            return "completed";
+        case PlanStatus::FAILED:
+            return "failed";
+        case PlanStatus::ABORTED:
+            return "aborted";
+    }
+    return "unknown";
+}
+
+struct AttemptBuild {
+    std::string plan_id;
+    std::string trajectory_id;
+    nlohmann::json trajectory = nlohmann::json::object();
+    bool has_trajectory = false;
+    nlohmann::json metrics = nlohmann::json::object();
+    bool has_metrics = false;
+    std::vector<nlohmann::json> generation_calls;
+    std::vector<nlohmann::json> retrieval_diagnostics;
+    bool duplicate_trajectory = false;
+    bool duplicate_metrics = false;
+};
+
+nlohmann::json projectAttempt(const AttemptBuild& attempt) {
+    nlohmann::json out = nlohmann::json::object();
+    out["plan_id"] = attempt.plan_id;
+    out["trajectory_id"] = attempt.trajectory_id.empty() ? trajectoryIdForPlan(attempt.plan_id)
+                                                        : attempt.trajectory_id;
+    out["unit"] = "plan_attempt";
+    out["duplicate_trajectory"] = attempt.duplicate_trajectory;
+    out["duplicate_metrics"] = attempt.duplicate_metrics;
+
+    nlohmann::json joins = {
+        {"trajectory", attempt.has_trajectory},
+        {"cognitive_metrics", attempt.has_metrics},
+        {"generation_calls", !attempt.generation_calls.empty()},
+        {"retrieval_diagnostics", !attempt.retrieval_diagnostics.empty()},
+    };
+    nlohmann::json missing = nlohmann::json::array();
+    if (!attempt.has_trajectory) missing.push_back("trajectory");
+    if (!attempt.has_metrics) missing.push_back("cognitive_metrics");
+    if (attempt.generation_calls.empty()) missing.push_back("generation_calls");
+    joins["missing"] = missing;
+    out["joins"] = joins;
+
+    const nlohmann::json* capture = nullptr;
+    if (attempt.has_trajectory) {
+        capture = objectField(attempt.trajectory, "capture");
+    }
+    std::string predecessor_plan_id;
+    std::string predecessor_trajectory_id;
+    if (capture) {
+        predecessor_plan_id = stringField(*capture, "predecessor_plan_id");
+        predecessor_trajectory_id = stringField(*capture, "predecessor_trajectory_id");
+    }
+    out["predecessor_plan_id"] = predecessor_plan_id;
+    out["predecessor_trajectory_id"] = predecessor_trajectory_id;
+    out["revision_is_same_attempt"] = true;
+    out["resume_is_same_attempt"] = true;
+
+    nlohmann::json execution = observation(kUnmeasured);
+    execution["kind"] = "execution_success";
+    if (attempt.has_trajectory && attempt.trajectory.contains("final_status")
+        && attempt.trajectory["final_status"].is_number_integer()) {
+        const int status = attempt.trajectory["final_status"].get<int>();
+        execution["final_status"] = planStatusName(status);
+        if (status == static_cast<int>(PlanStatus::ACTIVE)) {
+            execution["state"] = kUnmeasured;
+            execution["record_complete"] = false;
+        } else {
+            execution["state"] = kMeasured;
+            execution["value"] = (status == static_cast<int>(PlanStatus::COMPLETED));
+            execution["record_complete"] = true;
+        }
+    } else if (attempt.has_metrics) {
+        const std::string outcome = stringField(attempt.metrics, "outcome");
+        execution["metrics_outcome"] = outcome;
+        if (outcome == "completed" || outcome == "failed" || outcome == "aborted") {
+            execution["state"] = kMeasured;
+            execution["value"] = (outcome == "completed");
+            execution["record_complete"] = true;
+        }
+    }
+    if (attempt.has_trajectory && attempt.trajectory.contains("success_score")
+        && attempt.trajectory["success_score"].is_number()) {
+        execution["mechanical_success_score"] =
+            measuredNumber(attempt.trajectory["success_score"].get<double>());
+    } else if (attempt.has_metrics && attempt.metrics.contains("final_success_score")
+               && attempt.metrics["final_success_score"].is_number()) {
+        execution["mechanical_success_score"] =
+            measuredNumber(attempt.metrics["final_success_score"].get<double>());
+    } else {
+        execution["mechanical_success_score"] = observation(kUnmeasured);
+    }
+    int error_steps = 0;
+    int step_count = 0;
+    if (attempt.has_trajectory && attempt.trajectory.contains("steps")
+        && attempt.trajectory["steps"].is_array()) {
+        for (const auto& step : attempt.trajectory["steps"]) {
+            ++step_count;
+            if (step.is_object() && !stringField(step, "error").empty()) {
+                ++error_steps;
+            }
+        }
+        execution["step_count"] = measuredInt(step_count);
+        execution["steps_with_error"] = measuredInt(error_steps);
+    } else {
+        execution["step_count"] = observation(kUnmeasured);
+        execution["steps_with_error"] = observation(kUnmeasured);
+    }
+    out["execution_success"] = execution;
+
+    nlohmann::json delivery = nlohmann::json::object();
+    bool saw_retrieval = false;
+    int retrieved = 0;
+    bool saw_llm = false;
+    bool saw_included = false;
+    int included = 0;
+    bool truncated_known = false;
+    bool truncated = false;
+    if (attempt.has_trajectory && attempt.trajectory.contains("steps")
+        && attempt.trajectory["steps"].is_array()) {
+        for (const auto& step : attempt.trajectory["steps"]) {
+            const auto result = stepResultObject(step);
+            const int type = stepType(step);
+            if (type == static_cast<int>(StepType::RETRIEVAL)
+                || result.contains("retrieved_chunk_count")) {
+                saw_retrieval = true;
+                if (result.contains("retrieved_chunk_count")
+                    && result["retrieved_chunk_count"].is_number_integer()) {
+                    retrieved += result["retrieved_chunk_count"].get<int>();
+                }
+            }
+            if (type == static_cast<int>(StepType::LLM) || result.contains("included_evidence")
+                || result.contains("synthesis_context_truncated")) {
+                saw_llm = true;
+            }
+            if (result.contains("included_evidence") && result["included_evidence"].is_array()) {
+                saw_included = true;
+                included += static_cast<int>(result["included_evidence"].size());
+            }
+            if (result.contains("synthesis_context_truncated")
+                && result["synthesis_context_truncated"].is_boolean()) {
+                truncated_known = true;
+                truncated = truncated || result["synthesis_context_truncated"].get<bool>();
+            }
+        }
+    }
+    if (!attempt.retrieval_diagnostics.empty()) {
+        saw_retrieval = true;
+        if (retrieved == 0) {
+            for (const auto& row : attempt.retrieval_diagnostics) {
+                const nlohmann::json* diag = objectField(row, "diagnostics");
+                const nlohmann::json& src = diag ? *diag : row;
+                if (src.contains("chunks_retrieved") && src["chunks_retrieved"].is_number_integer()) {
+                    retrieved += src["chunks_retrieved"].get<int>();
+                }
+            }
+        }
+    }
+    const bool metrics_partial =
+        attempt.has_metrics && boolField(attempt.metrics, "metrics_partial");
+    const bool trajectory_steps_known =
+        attempt.has_trajectory && attempt.trajectory.contains("steps")
+        && attempt.trajectory["steps"].is_array();
+    if (!saw_retrieval && attempt.has_metrics && !metrics_partial
+        && attempt.metrics.contains("retrieved_chunk_count")
+        && attempt.metrics["retrieved_chunk_count"].is_number_integer()
+        && predecessor_plan_id.empty()) {
+        // Metrics retrieved_chunk_count is attempt-local only when this plan has no predecessor.
+        // Successor metrics may already include predecessor retrievals.
+        // Partial metrics never become a complete computational count.
+        delivery["retrieved_chunk_count"] =
+            measuredInt(attempt.metrics["retrieved_chunk_count"].get<int>());
+        delivery["retrieved_chunk_count_source"] = "cognitive_metrics";
+    } else if (saw_retrieval) {
+        delivery["retrieved_chunk_count"] = measuredInt(retrieved);
+        delivery["retrieved_chunk_count_source"] = "plan_attempt_records";
+    } else {
+        delivery["retrieved_chunk_count"] = observation(kUnmeasured);
+        if (metrics_partial) {
+            delivery["retrieved_chunk_count"]["reason"] = "metrics_partial";
+        }
+    }
+    if (!trajectory_steps_known) {
+        delivery["included_evidence_count"] = observation(kUnmeasured);
+        delivery["synthesis_context_truncated"] = observation(kUnmeasured);
+        delivery["synthesis_output_incomplete"] = observation(kUnmeasured);
+        delivery["synthesis_fields_reason"] = "trajectory_steps_absent";
+    } else if (!saw_llm) {
+        delivery["included_evidence_count"] = observation(kInapplicable);
+        delivery["synthesis_context_truncated"] = observation(kInapplicable);
+        delivery["synthesis_output_incomplete"] = observation(kInapplicable);
+        delivery["synthesis_fields_reason"] = "no_llm_step_recorded";
+    } else {
+        delivery["included_evidence_count"] =
+            saw_included ? measuredInt(included) : observation(kUnmeasured);
+        delivery["synthesis_context_truncated"] =
+            truncated_known ? measuredBool(truncated) : observation(kUnmeasured);
+        if (attempt.has_metrics && !metrics_partial
+            && attempt.metrics.contains("synthesis_output_incomplete")
+            && attempt.metrics["synthesis_output_incomplete"].is_boolean()) {
+            delivery["synthesis_output_incomplete"] =
+                measuredBool(attempt.metrics["synthesis_output_incomplete"].get<bool>());
+        } else {
+            delivery["synthesis_output_incomplete"] = observation(kUnmeasured);
+            if (metrics_partial) {
+                delivery["synthesis_output_incomplete"]["reason"] = "metrics_partial";
+            }
+        }
+    }
+    out["retrieval_delivery"] = delivery;
+
+    const nlohmann::json* evaluation = capture ? objectField(*capture, "evaluation") : nullptr;
+    nlohmann::json stage2 = nlohmann::json::object();
+    stage2["outcome_quality"] = projectAxis(evaluation, "outcome_quality");
+    stage2["learning_value"] = projectAxis(evaluation, "learning_value");
+    stage2["goal_satisfaction"] = projectAxis(evaluation, "goal_satisfaction");
+    if (!attempt.has_trajectory || !capture) {
+        stage2["infer"] = observation(kUnmeasured);
+    } else if (!evaluation) {
+        stage2["infer"] = observation(kUnmeasured);
+    } else {
+        const std::string traj_id = out["trajectory_id"].get<std::string>();
+        const bool infer_ok = historyHasPrefix(*evaluation, "autonomous_infer:" + traj_id);
+        const bool infer_failed =
+            historyHasPrefix(*evaluation, "autonomous_infer_failed:" + traj_id);
+        if (infer_ok) {
+            stage2["infer"] = measuredBool(true);
+            stage2["infer"]["outcome"] = "merged";
+        } else if (infer_failed) {
+            stage2["infer"] = observation(kUnknown);
+            stage2["infer"]["outcome"] = "autonomous_infer_failed";
+        } else {
+            stage2["infer"] = observation(kUnmeasured);
+            stage2["infer"]["outcome"] = "unevaluated";
+        }
+    }
+    out["objective_satisfaction"] = stage2["goal_satisfaction"];
+    out["learning_value"] = stage2["learning_value"];
+    out["stage2"] = stage2;
+
+    nlohmann::json generation = nlohmann::json::object();
+    if (attempt.generation_calls.empty()) {
+        generation["call_count"] = observation(kUnmeasured);
+        generation["tokens"] = observation(kUnmeasured);
+        generation["experience_eval_calls"] = observation(kUnmeasured);
+    } else {
+        std::unordered_set<std::string> seen;
+        int unique_calls = 0;
+        int eval_calls = 0;
+        int revision_calls = 0;
+        int reported = 0;
+        int unavailable = 0;
+        std::int64_t tokens = 0;
+        bool tokens_complete = true;
+        for (const auto& call : attempt.generation_calls) {
+            std::string id = stringField(call, "generation_id");
+            if (id.empty()) {
+                id = call.dump();
+            }
+            if (!seen.insert(id).second) {
+                continue;
+            }
+            ++unique_calls;
+            const std::string type = stringField(call, "call_type");
+            if (type == "experience_eval") ++eval_calls;
+            if (type == "revision" || type == "revision_retry") ++revision_calls;
+            const std::string usage = stringField(call, "provider_usage");
+            if (usage == "reported") {
+                ++reported;
+                if (call.contains("total_tokens") && call["total_tokens"].is_number_integer()) {
+                    tokens += call["total_tokens"].get<std::int64_t>();
+                } else if (call.contains("prompt_tokens") && call.contains("completion_tokens")
+                           && call["prompt_tokens"].is_number_integer()
+                           && call["completion_tokens"].is_number_integer()) {
+                    tokens += call["prompt_tokens"].get<std::int64_t>()
+                              + call["completion_tokens"].get<std::int64_t>();
+                } else {
+                    tokens_complete = false;
+                }
+            } else {
+                ++unavailable;
+                tokens_complete = false;
+            }
+        }
+        generation["call_count"] = measuredInt(unique_calls);
+        generation["revision_call_count"] = measuredInt(revision_calls);
+        generation["provider_usage_reported"] = measuredInt(reported);
+        generation["provider_usage_unavailable"] = measuredInt(unavailable);
+        generation["tokens"] = tokens_complete ? measuredNumber(static_cast<double>(tokens))
+                                               : observation(kUnmeasured);
+        generation["experience_eval_calls"] =
+            eval_calls > 0 ? measuredInt(eval_calls) : observation(kUnmeasured);
+    }
+    out["generation"] = generation;
+
+    nlohmann::json cost = observation(kUnmeasured);
+    if (attempt.has_metrics) {
+        const bool partial = boolField(attempt.metrics, "metrics_partial");
+        cost["metrics_partial"] = partial;
+        if (partial) {
+            cost["state"] = kUnmeasured;
+            cost["reason"] = stringField(attempt.metrics, "metrics_partial_reason");
+            if (cost["reason"].get<std::string>().empty()) {
+                cost["reason"] = "metrics_partial";
+            }
+        } else if (attempt.metrics.contains("total_tokens")
+                   && attempt.metrics["total_tokens"].is_number()
+                   && attempt.metrics["total_tokens"].get<double>() > 0) {
+            cost = measuredNumber(attempt.metrics["total_tokens"].get<double>());
+            cost["source"] = "cognitive_metrics";
+            cost["metrics_partial"] = false;
+        } else {
+            cost["reason"] = "token_total_absent_or_zero";
+        }
+        if (!predecessor_plan_id.empty()) {
+            cost["counters_may_span_predecessors"] = true;
+        }
+    }
+    out["metrics_tokens"] = cost;
+
+    out["skeleton_extraction"] =
+        projectExtraction(capture, attempt.has_trajectory, "skeleton", "reasoning_skeletons");
+    out["methodology_extraction"] =
+        projectExtraction(capture, attempt.has_trajectory, "methodology", "methodologies");
+
+    return out;
+}
+
+} // namespace
+
+std::string trajectoryIdForPlan(const std::string& plan_id) {
+    if (plan_id.empty()) return {};
+    if (plan_id.rfind("traj-", 0) == 0) return plan_id;
+    return "traj-" + plan_id;
+}
+
+std::string planIdFromTrajectory(const nlohmann::json& trajectory) {
+    if (!trajectory.is_object()) return {};
+    if (const auto* plan = objectField(trajectory, "plan_initial")) {
+        const std::string id = stringField(*plan, "plan_id");
+        if (!id.empty()) return id;
+    }
+    return stripTrajPrefix(stringField(trajectory, "trajectory_id"));
+}
+
+std::vector<nlohmann::json> loadJsonlReadOnly(const std::string& path, int* skipped_malformed) {
+    std::vector<nlohmann::json> rows;
+    if (skipped_malformed) *skipped_malformed = 0;
+    if (path.empty()) return rows;
+    std::ifstream in(path);
+    if (!in) return rows;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        try {
+            auto parsed = nlohmann::json::parse(line);
+            if (parsed.is_object()) {
+                rows.push_back(std::move(parsed));
+            } else if (skipped_malformed) {
+                ++(*skipped_malformed);
+            }
+        } catch (...) {
+            if (skipped_malformed) ++(*skipped_malformed);
+        }
+    }
+    return rows;
+}
+
+Sources loadSourcesReadOnly(const std::string& metrics_jsonl,
+                            const std::string& generation_calls_jsonl,
+                            const std::string& retrieval_diagnostics_jsonl,
+                            const std::vector<nlohmann::json>& trajectories) {
+    Sources sources;
+    sources.trajectories = trajectories;
+    sources.cognitive_metrics = loadJsonlReadOnly(metrics_jsonl);
+    sources.generation_calls = loadJsonlReadOnly(generation_calls_jsonl);
+    sources.retrieval_diagnostics = loadJsonlReadOnly(retrieval_diagnostics_jsonl);
+    return sources;
+}
+
+nlohmann::json project(const Sources& sources) {
+    std::unordered_map<std::string, AttemptBuild> attempts;
+
+    auto ensure = [&](const std::string& plan_id) -> AttemptBuild& {
+        auto& attempt = attempts[plan_id];
+        if (attempt.plan_id.empty()) {
+            attempt.plan_id = plan_id;
+            attempt.trajectory_id = trajectoryIdForPlan(plan_id);
+        }
+        return attempt;
+    };
+
+    for (const auto& trajectory : sources.trajectories) {
+        if (!trajectory.is_object()) continue;
+        const std::string plan_id = planIdFromTrajectory(trajectory);
+        if (plan_id.empty()) continue;
+        auto& attempt = ensure(plan_id);
+        if (attempt.has_trajectory) {
+            attempt.duplicate_trajectory = true;
+            const bool incoming_capture =
+                trajectory.contains("capture") && trajectory["capture"].is_object();
+            const bool existing_capture =
+                attempt.trajectory.contains("capture") && attempt.trajectory["capture"].is_object();
+            if (existing_capture && !incoming_capture) {
+                continue;
+            }
+        }
+        attempt.has_trajectory = true;
+        attempt.trajectory = trajectory;
+        const std::string traj_id = stringField(trajectory, "trajectory_id");
+        if (!traj_id.empty()) attempt.trajectory_id = traj_id;
+    }
+
+    std::unordered_set<std::string> seen_metrics;
+    for (const auto& metrics : sources.cognitive_metrics) {
+        if (!metrics.is_object()) continue;
+        const std::string plan_id = stringField(metrics, "plan_id");
+        if (plan_id.empty()) continue;
+        std::string metrics_id = stringField(metrics, "metrics_id");
+        if (metrics_id.empty()) metrics_id = plan_id;
+        auto& attempt = ensure(plan_id);
+        if (!seen_metrics.insert(metrics_id).second) {
+            attempt.duplicate_metrics = true;
+            continue;
+        }
+        if (attempt.has_metrics) {
+            attempt.duplicate_metrics = true;
+            continue;
+        }
+        attempt.has_metrics = true;
+        attempt.metrics = metrics;
+    }
+
+    std::unordered_set<std::string> seen_generation;
+    for (const auto& call : sources.generation_calls) {
+        if (!call.is_object()) continue;
+        const std::string plan_id = stringField(call, "plan_id");
+        if (plan_id.empty()) continue;
+        std::string generation_id = stringField(call, "generation_id");
+        if (generation_id.empty()) generation_id = call.dump();
+        if (!seen_generation.insert(generation_id).second) continue;
+        ensure(plan_id).generation_calls.push_back(call);
+    }
+
+    for (const auto& row : sources.retrieval_diagnostics) {
+        if (!row.is_object()) continue;
+        const nlohmann::json* diag = objectField(row, "diagnostics");
+        const nlohmann::json& src = diag ? *diag : row;
+        const std::string plan_id = stringField(src, "plan_id");
+        if (plan_id.empty()) continue;
+        ensure(plan_id).retrieval_diagnostics.push_back(row);
+    }
+
+    nlohmann::json attempt_json = nlohmann::json::array();
+    std::unordered_map<std::string, nlohmann::json> projected;
+    std::unordered_map<std::string, std::string> predecessor_of;
+    std::unordered_map<std::string, std::vector<std::string>> children_of;
+    for (auto& entry : attempts) {
+        nlohmann::json item = projectAttempt(entry.second);
+        predecessor_of[entry.first] = item.value("predecessor_plan_id", "");
+        projected[entry.first] = item;
+    }
+    for (const auto& entry : predecessor_of) {
+        if (!entry.second.empty() && projected.count(entry.second)) {
+            children_of[entry.second].push_back(entry.first);
+        }
+    }
+
+    auto findRoot = [&](const std::string& start) {
+        std::string current = start;
+        std::unordered_set<std::string> seen;
+        while (true) {
+            if (!seen.insert(current).second) {
+                return std::pair<std::string, std::string>{current, "cycle"};
+            }
+            const std::string pred = predecessor_of[current];
+            if (pred.empty()) {
+                return std::pair<std::string, std::string>{current, "root"};
+            }
+            if (!projected.count(pred)) {
+                return std::pair<std::string, std::string>{current, "missing_predecessor"};
+            }
+            current = pred;
+        }
+    };
+
+    std::unordered_map<std::string, std::vector<std::string>> members_of_root;
+    std::unordered_map<std::string, std::string> lineage_issue;
+    for (const auto& entry : projected) {
+        const auto root = findRoot(entry.first);
+        members_of_root[root.first].push_back(entry.first);
+        if (root.second != "root") {
+            lineage_issue[root.first] = root.second;
+        }
+        if (children_of[entry.first].size() > 1) {
+            lineage_issue[root.first] = "ambiguous_successors";
+        }
+    }
+
+    auto chainFromRoot = [&](const std::string& root) {
+        std::vector<std::string> chain;
+        std::string current = root;
+        std::unordered_set<std::string> seen;
+        while (!current.empty() && projected.count(current) && seen.insert(current).second) {
+            chain.push_back(current);
+            const auto& kids = children_of[current];
+            if (kids.size() != 1) break;
+            current = kids.front();
+        }
+        return chain;
+    };
+
+    nlohmann::json lifecycles = nlohmann::json::array();
+    std::unordered_set<std::string> emitted_roots;
+    for (const auto& entry : members_of_root) {
+        const std::string& root = entry.first;
+        if (!emitted_roots.insert(root).second) continue;
+        const auto chain = chainFromRoot(root);
+        nlohmann::json life = nlohmann::json::object();
+        life["unit"] = "goal_lifecycle";
+        life["root_plan_id"] = root;
+        life["attempt_count"] = static_cast<int>(chain.size());
+        nlohmann::json ids = nlohmann::json::array();
+        for (const auto& id : chain) ids.push_back(id);
+        life["plan_ids"] = ids;
+        const std::string issue = lineage_issue.count(root) ? lineage_issue[root] : "";
+        life["lineage_complete"] = issue.empty();
+        life["lineage_issue"] = issue;
+        const std::string terminal = chain.empty() ? root : chain.back();
+        life["terminal_plan_id"] = terminal;
+        const auto& terminal_attempt = projected[terminal];
+        life["execution_success"] = terminal_attempt["execution_success"];
+        life["objective_satisfaction"] = terminal_attempt["objective_satisfaction"];
+        life["learning_value"] = terminal_attempt["learning_value"];
+
+        nlohmann::json retrieval = observation(kUnmeasured);
+        const AttemptBuild& terminal_build = attempts[terminal];
+        const bool terminal_metrics_partial =
+            terminal_build.has_metrics && boolField(terminal_build.metrics, "metrics_partial");
+        life["metrics_partial"] = terminal_metrics_partial;
+        life["lineage_complete_implies_complete_computational_measurements"] = false;
+        if (terminal_metrics_partial) {
+            retrieval["reason"] = "metrics_partial";
+        } else if (issue.empty() && terminal_build.has_metrics
+            && terminal_build.metrics.contains("retrieved_chunk_count")
+            && terminal_build.metrics["retrieved_chunk_count"].is_number_integer()) {
+            retrieval = measuredInt(terminal_build.metrics["retrieved_chunk_count"].get<int>());
+            retrieval["source"] = "terminal_cognitive_metrics";
+            retrieval["note"] = "successor metrics may already include predecessor retrievals";
+        } else if (issue.empty()) {
+            int sum = 0;
+            bool any = false;
+            bool complete = true;
+            for (const auto& id : chain) {
+                const auto& del = projected[id]["retrieval_delivery"]["retrieved_chunk_count"];
+                if (del.value("state", "") == kMeasured) {
+                    any = true;
+                    sum += del.value("value", 0);
+                } else {
+                    complete = false;
+                }
+            }
+            if (any && complete) {
+                retrieval = measuredInt(sum);
+                retrieval["source"] = "sum_plan_attempt_retrievals";
+            }
+        } else {
+            retrieval["reason"] = "lineage_incomplete_or_ambiguous";
+        }
+        life["retrieved_chunk_count"] = retrieval;
+
+        int generation_calls = 0;
+        bool generation_complete = true;
+        bool any_generation = false;
+        for (const auto& id : chain) {
+            const auto& gen = projected[id]["generation"]["call_count"];
+            if (gen.value("state", "") == kMeasured) {
+                any_generation = true;
+                generation_calls += gen.value("value", 0);
+            } else {
+                generation_complete = false;
+            }
+        }
+        if (any_generation && generation_complete && issue.empty()) {
+            life["generation_call_count"] = measuredInt(generation_calls);
+        } else {
+            life["generation_call_count"] = observation(kUnmeasured);
+        }
+
+        nlohmann::json tokens = observation(kUnmeasured);
+        nlohmann::json computational = observation(kUnmeasured);
+        if (terminal_metrics_partial) {
+            tokens["reason"] = "metrics_partial";
+            computational["reason"] = "metrics_partial";
+        } else if (issue.empty() && terminal_build.has_metrics) {
+            tokens = terminal_attempt["metrics_tokens"];
+            tokens["source"] = "terminal_cognitive_metrics";
+            tokens["counted_once"] = true;
+            if (tokens.value("state", "") == kMeasured
+                && retrieval.value("state", "") == kMeasured) {
+                computational = observation(kMeasured);
+                computational["reason"] = "terminal_metrics_complete";
+            } else {
+                computational["reason"] = "computational_fields_incomplete";
+            }
+        } else if (!issue.empty()) {
+            computational["reason"] = "lineage_incomplete_or_ambiguous";
+        } else {
+            computational["reason"] = "terminal_metrics_absent";
+        }
+        life["metrics_tokens"] = tokens;
+        life["computational_measurements"] = computational;
+        life["double_count_guard"] = {
+            {"revisions_share_plan_id", true},
+            {"resume_shares_plan_id", true},
+            {"successor_is_new_plan_attempt", true},
+            {"metrics_tokens_counted_once_from_terminal", true},
+            {"do_not_sum_mechanical_scores", true},
+        };
+        lifecycles.push_back(std::move(life));
+    }
+
+    for (auto& entry : projected) {
+        attempt_json.push_back(entry.second);
+    }
+
+    return nlohmann::json{
+        {"schema", "thoth.lifecycle_observation.f1"},
+        {"runtime_cognition_depends_on_projection", false},
+        {"attempts", attempt_json},
+        {"lifecycles", lifecycles},
+    };
+}
+
+} // namespace LifecycleObservation
+} // namespace Thoth
