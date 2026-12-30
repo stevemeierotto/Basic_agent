@@ -4317,6 +4317,13 @@ ExecutiveController::ensure_stage2_evaluation_durable() {
                 built.truncated,
                 built.core_exceeds_budget);
         }
+        try {
+            Thoth::GenerationRecordFields fields;
+            Thoth::ExperienceEvaluation::fillEvaluationGenerationFields(
+                fields, generated, applied, "autonomous_infer:" + traj_id + ":0");
+            Thoth::GenerationCallLog::append(generated, fields);
+        } catch (...) {
+        }
         if (!applied) {
             Thoth::ExperienceEvaluation::recordAutonomousInferFailed(capture, traj_id);
         }

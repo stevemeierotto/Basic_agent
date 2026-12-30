@@ -48,6 +48,56 @@ nlohmann::json measuredInt(int value) {
     return nlohmann::json{{"state", kMeasured}, {"value", value}};
 }
 
+bool stepIdsContainPrefix(const nlohmann::json& call, const std::string& prefix) {
+    if (!call.is_object() || !call.contains("step_ids") || !call["step_ids"].is_array()) {
+        return false;
+    }
+    for (const auto& id : call["step_ids"]) {
+        if (id.is_string() && id.get<std::string>().rfind(prefix, 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+nlohmann::json projectGenerationCallOutcome(const nlohmann::json& call) {
+    nlohmann::json out = nlohmann::json::object();
+    out["generation_id"] = stringField(call, "generation_id");
+    if (call.contains("provider_ok") && call["provider_ok"].is_boolean()) {
+        out["provider_ok"] = measuredBool(call["provider_ok"].get<bool>());
+    } else {
+        out["provider_ok"] = observation(kUnmeasured);
+    }
+    if (call.contains("parse_ok") && call["parse_ok"].is_boolean()) {
+        out["parse_ok"] = measuredBool(call["parse_ok"].get<bool>());
+    } else {
+        out["parse_ok"] = observation(kUnmeasured);
+    }
+    if (call.contains("validation_ok") && call["validation_ok"].is_boolean()) {
+        out["validation_ok"] = measuredBool(call["validation_ok"].get<bool>());
+    } else {
+        out["validation_ok"] = observation(kUnmeasured);
+    }
+    const std::string finish = stringField(call, "finish_reason");
+    if (!finish.empty()) {
+        out["finish_reason"] = measuredBool(true);
+        out["finish_reason"]["value"] = finish;
+    } else if (call.contains("finish_reason")) {
+        out["finish_reason"] = observation(kUnmeasured);
+        out["finish_reason"]["reason"] = "finish_reason_empty";
+    } else {
+        out["finish_reason"] = observation(kUnmeasured);
+    }
+    const std::string failure = stringField(call, "failure_class");
+    if (!failure.empty()) {
+        out["failure_class"] = measuredBool(true);
+        out["failure_class"]["value"] = failure;
+    } else {
+        out["failure_class"] = observation(kUnmeasured);
+    }
+    return out;
+}
+
 std::string stripTrajPrefix(const std::string& trajectory_id) {
     static const std::string kPrefix = "traj-";
     if (trajectory_id.rfind(kPrefix, 0) == 0) {
@@ -417,13 +467,49 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
         if (infer_ok) {
             stage2["infer"] = measuredBool(true);
             stage2["infer"]["outcome"] = "merged";
+            stage2["durable_evaluation"] = measuredBool(true);
+            stage2["durable_evaluation"]["outcome"] = "merged";
         } else if (infer_failed) {
             stage2["infer"] = observation(kUnknown);
             stage2["infer"]["outcome"] = "autonomous_infer_failed";
+            stage2["durable_evaluation"] = observation(kUnknown);
+            stage2["durable_evaluation"]["outcome"] = "autonomous_infer_failed";
         } else {
             stage2["infer"] = observation(kUnmeasured);
             stage2["infer"]["outcome"] = "unevaluated";
+            stage2["durable_evaluation"] = observation(kUnmeasured);
+            stage2["durable_evaluation"]["outcome"] = "unevaluated";
         }
+    }
+    if (!stage2.contains("durable_evaluation")) {
+        stage2["durable_evaluation"] = observation(kUnmeasured);
+    }
+
+    const nlohmann::json* latest_stage2_call = nullptr;
+    for (const auto& call : attempt.generation_calls) {
+        if (stringField(call, "call_type") != "experience_eval") {
+            continue;
+        }
+        if (stepIdsContainPrefix(call, "autonomous_infer:")) {
+            latest_stage2_call = &call;
+        }
+    }
+    if (latest_stage2_call) {
+        stage2["latest_generation"] = projectGenerationCallOutcome(*latest_stage2_call);
+        const bool merged_in_memory =
+            latest_stage2_call->contains("validation_ok")
+            && (*latest_stage2_call)["validation_ok"].is_boolean()
+            && (*latest_stage2_call)["validation_ok"].get<bool>();
+        stage2["latest_generation"]["in_memory_merge"] = merged_in_memory;
+        const bool durable =
+            stage2["durable_evaluation"].value("outcome", "") == "merged"
+            || stage2["durable_evaluation"].value("outcome", "") == "autonomous_infer_failed";
+        stage2["latest_generation"]["durable_evaluation"] = durable;
+        if (merged_in_memory && !durable) {
+            stage2["durable_evaluation"]["reason"] = "generation_merge_not_durable";
+        }
+    } else {
+        stage2["latest_generation"] = observation(kUnmeasured);
     }
     out["objective_satisfaction"] = stage2["goal_satisfaction"];
     out["learning_value"] = stage2["learning_value"];
@@ -434,15 +520,21 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
         generation["call_count"] = observation(kUnmeasured);
         generation["tokens"] = observation(kUnmeasured);
         generation["experience_eval_calls"] = observation(kUnmeasured);
+        generation["stage2_eval_calls"] = observation(kUnmeasured);
+        generation["learning_reeval_calls"] = observation(kUnmeasured);
+        generation["latest_stage2_call"] = observation(kUnmeasured);
     } else {
         std::unordered_set<std::string> seen;
         int unique_calls = 0;
         int eval_calls = 0;
+        int stage2_calls = 0;
+        int reeval_calls = 0;
         int revision_calls = 0;
         int reported = 0;
         int unavailable = 0;
         std::int64_t tokens = 0;
         bool tokens_complete = true;
+        const nlohmann::json* latest_stage2 = nullptr;
         for (const auto& call : attempt.generation_calls) {
             std::string id = stringField(call, "generation_id");
             if (id.empty()) {
@@ -453,7 +545,16 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
             }
             ++unique_calls;
             const std::string type = stringField(call, "call_type");
-            if (type == "experience_eval") ++eval_calls;
+            if (type == "experience_eval") {
+                ++eval_calls;
+                if (stepIdsContainPrefix(call, "autonomous_infer:")) {
+                    ++stage2_calls;
+                    latest_stage2 = &call;
+                } else if (stepIdsContainPrefix(call, "feedback:")
+                           || stepIdsContainPrefix(call, "label:")) {
+                    ++reeval_calls;
+                }
+            }
             if (type == "revision" || type == "revision_retry") ++revision_calls;
             const std::string usage = stringField(call, "provider_usage");
             if (usage == "reported") {
@@ -481,6 +582,13 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
                                                : observation(kUnmeasured);
         generation["experience_eval_calls"] =
             eval_calls > 0 ? measuredInt(eval_calls) : observation(kUnmeasured);
+        generation["stage2_eval_calls"] =
+            stage2_calls > 0 ? measuredInt(stage2_calls) : observation(kUnmeasured);
+        generation["learning_reeval_calls"] =
+            reeval_calls > 0 ? measuredInt(reeval_calls) : observation(kUnmeasured);
+        generation["latest_stage2_call"] = latest_stage2
+            ? projectGenerationCallOutcome(*latest_stage2)
+            : observation(kUnmeasured);
     }
     out["generation"] = generation;
 

@@ -38,9 +38,11 @@
 
 #pragma once
 
+#include "alp_sha256.h"
 #include "cm1_telemetry.h"
 #include "config.h"
 #include "experience_capture.h"
+#include "generation_call.h"
 #include "information_requirement.h"
 #include "json.hpp"
 #include "trajectory.h"
@@ -691,6 +693,69 @@ inline bool cm1EvidenceNeedsLearningReeval(const nlohmann::json& evaluation,
     return true;
 }
 
+/** Outermost `{...}` object used by Stage 2 and CM-1 evaluation apply. */
+struct EvaluationModelParse {
+    bool parse_ok = false;
+    nlohmann::json object = nlohmann::json::object();
+};
+
+inline EvaluationModelParse parseEvaluationModelJson(const std::string& model_text) {
+    EvaluationModelParse out;
+    std::string json_text = model_text;
+    const auto start = json_text.find('{');
+    const auto end = json_text.rfind('}');
+    if (start == std::string::npos || end == std::string::npos || end <= start) {
+        return out;
+    }
+    json_text = json_text.substr(start, end - start + 1);
+    try {
+        out.object = nlohmann::json::parse(json_text);
+    } catch (...) {
+        out.object = nlohmann::json::object();
+        return out;
+    }
+    if (!out.object.is_object()) {
+        out.object = nlohmann::json::object();
+        return out;
+    }
+    out.parse_ok = true;
+    return out;
+}
+
+/**
+ * Classify an experience_eval generateCall using the same parse the apply
+ * helpers use. Does not change acceptance, merge, or retry.
+ */
+inline void fillEvaluationGenerationFields(GenerationRecordFields& fields,
+                                           const GenerationOutcome& generated,
+                                           bool applied,
+                                           const std::string& evidence_id) {
+    fields.associated_generation_id = generated.generation_id;
+    fields.completion_sha256 = sha256Hex(generated.text);
+    if (!evidence_id.empty()) {
+        fields.step_ids.push_back(evidence_id);
+    }
+    if (!generated.ok) {
+        fields.failure_class = "provider";
+        return;
+    }
+    const EvaluationModelParse parsed = parseEvaluationModelJson(generated.text);
+    fields.has_parse_ok = true;
+    fields.parse_ok = parsed.parse_ok;
+    fields.has_validation_ok = true;
+    fields.validation_ok = applied;
+    if (applied) {
+        fields.failure_class = "none";
+        fields.attempt_disposition = "accepted";
+        return;
+    }
+    if (generated.finish_reason == "length") {
+        fields.failure_class = "length";
+        return;
+    }
+    fields.failure_class = parsed.parse_ok ? "schema" : "parse";
+}
+
 /** Parse initial autonomous infer (outcome / learning / goal axes + progress). */
 inline bool applyAutonomousInferResult(nlohmann::json& capture,
                                        const std::string& trajectory_id,
@@ -699,20 +764,9 @@ inline bool applyAutonomousInferResult(nlohmann::json& capture,
                                        bool truncated = false,
                                        bool core_exceeds_budget = false) {
     if (at_ms <= 0) at_ms = nowMs();
-    std::string json_text = model_text;
-    const auto start = json_text.find('{');
-    const auto end = json_text.rfind('}');
-    if (start == std::string::npos || end == std::string::npos || end <= start) {
-        return false;
-    }
-    json_text = json_text.substr(start, end - start + 1);
-    nlohmann::json parsed;
-    try {
-        parsed = nlohmann::json::parse(json_text);
-    } catch (...) {
-        return false;
-    }
-    if (!parsed.is_object()) return false;
+    const EvaluationModelParse parsed_eval = parseEvaluationModelJson(model_text);
+    if (!parsed_eval.parse_ok) return false;
+    const nlohmann::json& parsed = parsed_eval.object;
     const auto outcome = axisFromModelAssessment(
         parsed.contains("outcome_quality") ? parsed["outcome_quality"] : nlohmann::json{}, at_ms);
     const auto learning = axisFromModelAssessment(
@@ -771,18 +825,9 @@ inline bool applyLearningReevalResult(nlohmann::json& capture,
                                       const nlohmann::json& cm1_refs,
                                       std::int64_t at_ms = 0) {
     if (at_ms <= 0) at_ms = nowMs();
-    std::string json_text = model_text;
-    const auto start = json_text.find('{');
-    const auto end = json_text.rfind('}');
-    if (start == std::string::npos || end == std::string::npos || end <= start) return false;
-    json_text = json_text.substr(start, end - start + 1);
-    nlohmann::json parsed;
-    try {
-        parsed = nlohmann::json::parse(json_text);
-    } catch (...) {
-        return false;
-    }
-    if (!parsed.is_object()) return false;
+    const EvaluationModelParse parsed_eval = parseEvaluationModelJson(model_text);
+    if (!parsed_eval.parse_ok) return false;
+    const nlohmann::json& parsed = parsed_eval.object;
     const auto learning = axisFromModelAssessment(
         parsed.contains("learning_value") ? parsed["learning_value"] : nlohmann::json{}, at_ms);
     if (!learning.apply) return false;

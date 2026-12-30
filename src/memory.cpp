@@ -11,6 +11,8 @@
 #include "../include/clock.h"
 #include "../include/decision_trace.h"
 #include "../include/file_handler.h"
+#include "../include/generation_call.h"
+#include "../include/generation_call_log.h"
 #include "../include/trajectory.h"
 #include <iostream>
 #include <algorithm>
@@ -1020,6 +1022,7 @@ bool Memory::runPendingLearningReevaluations(const std::string& plan_id,
         }
         Thoth::GenerationCallContext call;
         call.plan_id = plan_id;
+        call.session_id = getActiveSessionId();
         call.call_type = "experience_eval";
         Thoth::GenerationCallScope scope(call);
         const Thoth::GenerationOutcome generated = llm->generateCall(built.prompt, -1, {}, call);
@@ -1031,6 +1034,13 @@ bool Memory::runPendingLearningReevaluations(const std::string& plan_id,
         if (generated.ok) {
             applied = Thoth::ExperienceEvaluation::applyLearningReevalResult(
                 capture, cm1_key, generated.text, refs);
+        }
+        try {
+            Thoth::GenerationRecordFields fields;
+            Thoth::ExperienceEvaluation::fillEvaluationGenerationFields(
+                fields, generated, applied, cm1_key);
+            Thoth::GenerationCallLog::append(generated, fields);
+        } catch (...) {
         }
         if (!applied) {
             Thoth::ExperienceEvaluation::recordLearningReevalFailed(capture, cm1_key);
