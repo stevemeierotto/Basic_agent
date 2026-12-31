@@ -7,6 +7,8 @@
  */
 #include "../include/lifecycle_observation.h"
 
+#include "../include/assessment_continuation.h"
+#include "../include/information_requirement.h"
 #include "../include/plan.h"
 
 #include <algorithm>
@@ -280,6 +282,12 @@ nlohmann::json projectAxis(const nlohmann::json* evaluation, const char* axis_na
     const std::string polarity = stringField(*axis, "polarity");
     out["status"] = status;
     out["polarity"] = polarity.empty() ? "unknown" : polarity;
+    if (axis->contains("verified") && (*axis)["verified"].is_boolean()) {
+        out["verified"] = (*axis)["verified"];
+    }
+    if (axis->contains("verified_conflict") && (*axis)["verified_conflict"].is_boolean()) {
+        out["verified_conflict"] = (*axis)["verified_conflict"];
+    }
     if (status.empty() || status == "unevaluated" || polarity.empty() || polarity == "unknown") {
         out["state"] = kUnknown;
         return out;
@@ -289,6 +297,246 @@ nlohmann::json projectAxis(const nlohmann::json* evaluation, const char* axis_na
         return out;
     }
     out["state"] = kUnknown;
+    return out;
+}
+
+constexpr int kDiagnosticMaxReflections = 1000000;
+
+void copyStringIfPresent(nlohmann::json& out, const nlohmann::json& src, const char* key) {
+    if (src.contains(key) && src[key].is_string()) {
+        out[key] = src[key];
+    }
+}
+
+nlohmann::json projectVerificationStatus(const nlohmann::json* evaluation) {
+    nlohmann::json out = observation(kUnmeasured);
+    out["axis"] = "goal_satisfaction";
+    if (!evaluation) {
+        return out;
+    }
+    const nlohmann::json* axis = objectField(*evaluation, "goal_satisfaction");
+    if (!axis) {
+        return out;
+    }
+    const bool verified = boolField(*axis, "verified", false);
+    const bool conflict = boolField(*axis, "verified_conflict", false);
+    out["state"] = kMeasured;
+    out["verified"] = verified;
+    out["verified_conflict"] = conflict;
+    if (conflict) {
+        out["status"] = "conflict";
+    } else if (verified) {
+        out["status"] = "verified";
+    } else {
+        out["status"] = "unverified";
+    }
+    return out;
+}
+
+nlohmann::json projectVerifiedSatisfaction(const nlohmann::json* evaluation) {
+    nlohmann::json out = observation(kUnmeasured);
+    out["axis"] = "goal_satisfaction";
+    if (!evaluation) {
+        return out;
+    }
+    const nlohmann::json* axis = objectField(*evaluation, "goal_satisfaction");
+    if (!axis) {
+        return out;
+    }
+    if (boolField(*axis, "verified_conflict", false)) {
+        out["reason"] = "verified_conflict";
+        return out;
+    }
+    if (!boolField(*axis, "verified", false)) {
+        out["reason"] = "unverified";
+        return out;
+    }
+    const std::string status = stringField(*axis, "status");
+    const std::string polarity = stringField(*axis, "polarity");
+    out["status"] = status;
+    out["polarity"] = polarity.empty() ? "unknown" : polarity;
+    if (status.empty() || status == "unevaluated" || polarity.empty() || polarity == "unknown") {
+        out["state"] = kUnknown;
+        return out;
+    }
+    if (polarity == "positive" || polarity == "negative" || polarity == "mixed") {
+        out["state"] = kMeasured;
+        return out;
+    }
+    out["state"] = kUnknown;
+    return out;
+}
+
+nlohmann::json projectGoalProgress(const nlohmann::json* evaluation) {
+    nlohmann::json out = observation(kUnmeasured);
+    if (!evaluation) {
+        return out;
+    }
+    const nlohmann::json* progress = objectField(*evaluation, "goal_progress");
+    if (!progress) {
+        return out;
+    }
+    copyStringIfPresent(out, *progress, "status");
+    copyStringIfPresent(out, *progress, "unresolved_reason");
+    copyStringIfPresent(out, *progress, "next_action_or_blocker");
+    copyStringIfPresent(out, *progress, "next_capability");
+    copyStringIfPresent(out, *progress, "next_tool");
+    copyStringIfPresent(out, *progress, "further_reasoning_productive");
+    const std::string status = stringField(*progress, "status");
+    if (status.empty() || status == "unevaluated") {
+        out["state"] = kUnknown;
+        return out;
+    }
+    out["state"] = kMeasured;
+    return out;
+}
+
+nlohmann::json projectInformationRequirements(const nlohmann::json* capture) {
+    nlohmann::json out = observation(kUnmeasured);
+    out["scope"] = InformationRequirement::kScopePostAttemptStage2;
+    if (!capture) {
+        return out;
+    }
+    if (!capture->contains("information_requirements")) {
+        return out;
+    }
+    const auto& envelope = (*capture)["information_requirements"];
+    if (!envelope.is_object()) {
+        out["reason"] = "information_requirements_malformed";
+        return out;
+    }
+    if (!envelope.contains("scope") || !envelope["scope"].is_string()
+        || envelope["scope"].get<std::string>() != InformationRequirement::kScopePostAttemptStage2) {
+        out["reason"] = "information_requirements_scope_unsupported";
+        return out;
+    }
+    if (!envelope.contains("items") || !envelope["items"].is_array()) {
+        out["reason"] = "information_requirements_malformed";
+        return out;
+    }
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& item : envelope["items"]) {
+        if (!item.is_object()) {
+            out["reason"] = "information_requirements_malformed";
+            return out;
+        }
+        nlohmann::json copied = nlohmann::json::object();
+        copyStringIfPresent(copied, item, "requirement_id");
+        copyStringIfPresent(copied, item, "statement");
+        copyStringIfPresent(copied, item, "status");
+        copyStringIfPresent(copied, item, "next_action_or_blocker");
+        copyStringIfPresent(copied, item, "next_capability");
+        copyStringIfPresent(copied, item, "further_reasoning_productive");
+        if (item.contains("source") && item["source"].is_object()) {
+            copied["source"] = item["source"];
+        }
+        items.push_back(std::move(copied));
+    }
+    out["state"] = kMeasured;
+    out["scope"] = envelope["scope"];
+    out["item_count"] = static_cast<int>(items.size());
+    out["items"] = std::move(items);
+    return out;
+}
+
+nlohmann::json classificationEnvelope(const char* state) {
+    nlohmann::json out = observation(state);
+    out["observation_only"] = true;
+    out["authorizes_continuation"] = false;
+    out["unavailable_satisfaction_is_not_evidence_of_blocked_objective"] = true;
+    out["assumed_context"] = {
+        {"reflection_count", 0},
+        {"max_reflections", kDiagnosticMaxReflections},
+        {"prior_next_actions", nlohmann::json::array()},
+        {"fixed_plan_restricted", false},
+        {"capability_context_source", "diagnostic_defaults_not_runtime_config"},
+    };
+    out["unavailable_runtime_constraints"] = nlohmann::json::array({
+        "tool_registry",
+        "config_permissions",
+        "live_reflection_counters",
+        "repeated_approach_history",
+    });
+    return out;
+}
+
+const char* objectiveClassName(AssessmentContinuation::ObjectiveClass clas) {
+    switch (clas) {
+        case AssessmentContinuation::ObjectiveClass::Satisfied:
+            return "satisfied";
+        case AssessmentContinuation::ObjectiveClass::Actionable:
+            return "actionable";
+        case AssessmentContinuation::ObjectiveClass::Blocked:
+            return "blocked";
+    }
+    return "blocked";
+}
+
+nlohmann::json projectAssessmentClassification(const nlohmann::json* evaluation) {
+    if (!evaluation || !evaluation->is_object()) {
+        nlohmann::json out = classificationEnvelope(kUnmeasured);
+        out["skip_reason"] = "evaluation_missing";
+        out["reason"] = "evaluation_missing";
+        return out;
+    }
+
+    const nlohmann::json* gs = objectField(*evaluation, "goal_satisfaction");
+    const std::string gs_status = gs ? stringField(*gs, "status") : "unevaluated";
+    const std::string gs_polarity = gs ? stringField(*gs, "polarity") : "unknown";
+    if (!gs || gs_status == "unevaluated" || gs_status.empty() || gs_polarity.empty()
+        || gs_polarity == "unknown") {
+        nlohmann::json out = classificationEnvelope(kUnknown);
+        out["skip_reason"] = "goal_satisfaction_unavailable";
+        out["reason"] = "goal_satisfaction_unavailable";
+        return out;
+    }
+
+    const nlohmann::json* progress = objectField(*evaluation, "goal_progress");
+    const std::string next_capability =
+        progress ? stringField(*progress, "next_capability") : std::string();
+    const std::string next_action =
+        progress ? stringField(*progress, "next_action_or_blocker") : std::string();
+    const std::string next_tool = progress ? stringField(*progress, "next_tool") : std::string();
+    if ((gs_polarity == "negative" || gs_polarity == "mixed") && !next_action.empty()
+        && next_capability == AssessmentContinuation::kCapabilityTool) {
+        nlohmann::json out = classificationEnvelope(kUnmeasured);
+        out["reason"] = "tool_permission_not_recorded";
+        out["next_capability"] = next_capability;
+        out["next_tool"] = next_tool;
+        out["next_action"] = next_action;
+        return out;
+    }
+
+    AssessmentContinuation::CapabilityContext caps;
+    caps.fixed_plan_restricted = false;
+    const auto classified = AssessmentContinuation::classify(
+        *evaluation, caps, 0, kDiagnosticMaxReflections, {});
+    nlohmann::json out = classificationEnvelope(kMeasured);
+    out["class"] = objectiveClassName(classified.clas);
+    out["skip_reason"] = classified.skip_reason;
+    out["next_action"] = classified.next_action;
+    out["next_capability"] = classified.next_capability;
+    out["next_tool"] = classified.next_tool;
+    out["unresolved_reason"] = classified.unresolved_reason;
+    out["gs_polarity"] = classified.gs_polarity;
+    out["gs_confidence"] = classified.gs_confidence;
+    out["further_reasoning_productive"] = classified.productive;
+    return out;
+}
+
+nlohmann::json withheldF51(const nlohmann::json& source, const std::string& reason) {
+    nlohmann::json out = observation(kUnmeasured);
+    if (source.contains("axis")) {
+        out["axis"] = source["axis"];
+    }
+    if (source.contains("observation_only")) {
+        out["observation_only"] = true;
+        out["authorizes_continuation"] = false;
+        out["unavailable_satisfaction_is_not_evidence_of_blocked_objective"] = true;
+        out["assumed_context"] = source["assumed_context"];
+        out["unavailable_runtime_constraints"] = source["unavailable_runtime_constraints"];
+    }
+    out["reason"] = reason;
     return out;
 }
 
@@ -588,6 +836,11 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     out["objective_satisfaction"] = stage2["goal_satisfaction"];
     out["learning_value"] = stage2["learning_value"];
     out["stage2"] = stage2;
+    out["verification_status"] = projectVerificationStatus(evaluation);
+    out["verified_satisfaction"] = projectVerifiedSatisfaction(evaluation);
+    out["goal_progress"] = projectGoalProgress(evaluation);
+    out["information_requirements"] = projectInformationRequirements(capture);
+    out["assessment_classification"] = projectAssessmentClassification(evaluation);
 
     nlohmann::json generation = nlohmann::json::object();
     if (attempt.generation_calls.empty()) {
@@ -1171,6 +1424,11 @@ nlohmann::json project(const Sources& sources) {
         life["execution_success"] = terminal_attempt["execution_success"];
         life["objective_satisfaction"] = terminal_attempt["objective_satisfaction"];
         life["learning_value"] = terminal_attempt["learning_value"];
+        life["verification_status"] = terminal_attempt["verification_status"];
+        life["verified_satisfaction"] = terminal_attempt["verified_satisfaction"];
+        life["goal_progress"] = terminal_attempt["goal_progress"];
+        life["information_requirements"] = terminal_attempt["information_requirements"];
+        life["assessment_classification"] = terminal_attempt["assessment_classification"];
         if (terminal_unknown) {
             const std::string reason = assembly_issues[root].count("conflicting_predecessor_links")
                 ? "conflicting_predecessor_links" : "successor_trajectory_missing";
@@ -1183,6 +1441,10 @@ nlohmann::json project(const Sources& sources) {
                   std::pair<const char*, const char*>{"learning_value", "learning_value"}}) {
                 life[key] = projectAxis(nullptr, axis);
                 life[key]["reason"] = reason;
+            }
+            for (const char* key : {"verification_status", "verified_satisfaction", "goal_progress",
+                                    "information_requirements", "assessment_classification"}) {
+                life[key] = withheldF51(terminal_attempt[key], reason);
             }
         }
 
@@ -1413,7 +1675,9 @@ nlohmann::json project(const Sources& sources) {
          nlohmann::json::array({"pre_plan_goal_embedding_unowned",
                                 "observed_embedding_counts_are_not_complete_totals",
                                 "summed_embedding_request_duration_is_not_wall_clock",
-                                "clean_jsonl_source_does_not_establish_telemetry_completeness"})},
+                                "clean_jsonl_source_does_not_establish_telemetry_completeness",
+                                "assessment_continuation_classification_is_diagnostic_only",
+                                "unavailable_runtime_constraints_are_not_reconstructed"})},
     };
 }
 

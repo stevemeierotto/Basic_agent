@@ -7,6 +7,11 @@
  *
  * Diagnostic only. Runtime cognition must not depend on these joins.
  * Execution success, objective satisfaction, and learning value stay separate.
+ * Verification status is distinct from verified satisfaction. An unverified
+ * axis leaves verified satisfaction unmeasured. A verified axis preserves its
+ * recorded polarity. Conflicting verification does not produce an authoritative
+ * judgment. AssessmentContinuation classification is diagnostic only and does
+ * not treat unavailable satisfaction as a blocked objective.
  * Unknown, unmeasured, and inapplicable states are preserved.
  * Complete lineage does not override metrics_partial or imply complete
  * computational measurements. Missing extraction records stay unmeasured
