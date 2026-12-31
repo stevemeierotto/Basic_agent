@@ -32,14 +32,22 @@ CognitiveMetricsLogger& CognitiveMetricsLogger::instance() {
 
 CognitiveMetricsLogger::CognitiveMetricsLogger() = default;
 
-std::string CognitiveMetricsLogger::resolveLogFilePath() {
+static std::string resolveSharedLogPath(bool create) {
     if (const char* overridePath = std::getenv("THOTH_COGNITIVE_METRICS_LOG")) {
         if (*overridePath) {
             return overridePath;
         }
     }
     FileHandler fh;
-    return fh.getLogsPath("cognitive_metrics.jsonl");
+    return create ? fh.getLogsPath("cognitive_metrics.jsonl") : fh.resolveLogsPath("cognitive_metrics.jsonl");
+}
+
+std::string CognitiveMetricsLogger::resolveLogFilePath() {
+    return resolveSharedLogPath(true);
+}
+
+std::string CognitiveMetricsLogger::resolveLogFilePathReadOnly() {
+    return resolveSharedLogPath(false);
 }
 
 std::string CognitiveMetricsLogger::logFilePath() const {

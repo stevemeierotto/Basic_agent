@@ -20,6 +20,8 @@ public:
     static bool append(const EmbeddingRequestRecord& record);
 
     static std::string logFilePath();
+    /** Same path as logFilePath(), without creating the logs directory. */
+    static std::string logFilePathReadOnly();
 };
 
 } // namespace Thoth

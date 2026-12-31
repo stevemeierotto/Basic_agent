@@ -37,6 +37,36 @@ struct JsonlSourceLoad {
     int loaded_object_rows = 0;
 };
 
+/** F.4.3 trajectory-store load status. Ignored unless recorded. */
+struct TrajectorySourceLoad {
+    bool recorded = false;
+    std::string path;
+    bool available = false;
+    long long expected_rows = 0;
+    long long loaded_rows = 0;
+    int skipped_malformed = 0;
+    int skipped_missing_id = 0;
+    std::string error;
+
+    bool complete() const {
+        return available && error.empty() && expected_rows == loaded_rows
+            && skipped_malformed == 0 && skipped_missing_id == 0;
+    }
+};
+
+/** One predecessor link read outside the trajectory store. */
+struct PredecessorLink {
+    std::string predecessor_plan_id;
+    std::string predecessor_trajectory_id;
+    std::string source;
+};
+
+/** A known successor plan that has no stored trajectory. */
+struct UnrecordedSuccessor {
+    std::string plan_id;
+    std::vector<PredecessorLink> links;
+};
+
 struct Sources {
     std::vector<nlohmann::json> trajectories;
     std::vector<nlohmann::json> cognitive_metrics;
@@ -49,6 +79,12 @@ struct Sources {
     JsonlSourceLoad embedding_calls_load;
     bool loads_recorded = false;
     bool trajectories_supplied = false;
+
+    // F.4.3 assembly inputs. Off by default.
+    TrajectorySourceLoad trajectories_load;
+    std::vector<UnrecordedSuccessor> unrecorded_successors;
+    /** Adds record_origin, member_plan_ids, lineage_issues, and a stable cycle root. */
+    bool assembly_fields = false;
 };
 
 /**
@@ -61,6 +97,9 @@ struct Sources {
  * unavailable or malformed source. Independently supported observations stay.
  * Summed request duration is not wall-clock time. Unowned rows are not attached
  * to the currently active plan.
+ * Delivered retrieval counts come only from trajectory steps or cognitive
+ * metrics. A retrieval step without a count leaves the total unmeasured and
+ * keeps the observed counts in a separate, incomplete field.
  */
 nlohmann::json project(const Sources& sources);
 

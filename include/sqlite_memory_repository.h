@@ -91,6 +91,8 @@ public:
     bool storeActivePlan(const ActivePlanRecord& plan) override;
     std::optional<ActivePlanRecord> getActivePlan(const std::string& session_id) override;
     bool deleteActivePlan(const std::string& plan_id) override;
+    /** Every checkpoint across sessions, ordered by plan_id. SELECT only. */
+    std::vector<ActivePlanRecord> getAllActivePlans();
 
     /**
      * Test-only hook for the reliability harness.

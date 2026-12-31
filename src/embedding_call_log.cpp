@@ -27,14 +27,22 @@ bool containsForbiddenPayload(const nlohmann::json& line) {
 
 } // namespace
 
-std::string EmbeddingCallLog::logFilePath() {
+static std::string resolveSharedLogPath(bool create) {
     if (const char* overridePath = std::getenv("THOTH_EMBEDDING_CALLS_LOG")) {
         if (*overridePath) {
             return overridePath;
         }
     }
     FileHandler fh;
-    return fh.getLogsPath("embedding_calls.jsonl");
+    return create ? fh.getLogsPath("embedding_calls.jsonl") : fh.resolveLogsPath("embedding_calls.jsonl");
+}
+
+std::string EmbeddingCallLog::logFilePath() {
+    return resolveSharedLogPath(true);
+}
+
+std::string EmbeddingCallLog::logFilePathReadOnly() {
+    return resolveSharedLogPath(false);
 }
 
 bool EmbeddingCallLog::append(const EmbeddingRequestRecord& record) {

@@ -1121,6 +1121,32 @@ std::optional<MemoryRepository::ActivePlanRecord> SQLiteMemoryRepository::getAct
     } catch (...) { return std::nullopt; }
 }
 
+std::vector<MemoryRepository::ActivePlanRecord> SQLiteMemoryRepository::getAllActivePlans() {
+    std::vector<ActivePlanRecord> plans;
+    try {
+        const char* sql = "SELECT plan_id, session_id, goal, steps_json, current_index, controller_state, created_at_ms, updated_at_ms "
+                          "FROM active_plans ORDER BY plan_id;";
+        sqlite3_stmt* stmt;
+        if (sqlite3_prepare_v2(db_->handle, sql, -1, &stmt, nullptr) != SQLITE_OK) return plans;
+
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            ActivePlanRecord rec;
+            rec.plan_id = safe_col_text(stmt, 0);
+            rec.session_id = safe_col_text(stmt, 1);
+            rec.goal = safe_col_text(stmt, 2);
+            rec.steps_json = safe_col_text(stmt, 3);
+            rec.current_index = sqlite3_column_int(stmt, 4);
+            rec.controller_state = safe_col_text(stmt, 5);
+            rec.created_at_ms = sqlite3_column_int64(stmt, 6);
+            rec.updated_at_ms = sqlite3_column_int64(stmt, 7);
+            plans.push_back(std::move(rec));
+        }
+
+        sqlite3_finalize(stmt);
+    } catch (...) {}
+    return plans;
+}
+
 bool SQLiteMemoryRepository::deleteActivePlan(const std::string& plan_id) {
     try {
         const char* sql = "DELETE FROM active_plans WHERE plan_id = ?;";

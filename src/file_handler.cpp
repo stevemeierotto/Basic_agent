@@ -38,12 +38,22 @@ std::string FileHandler::getProjectRoot() const {
 }
 
 std::string FileHandler::getAgentWorkspacePath(const std::string& filename) const {
+    return agentWorkspacePath(filename, true);
+}
+
+std::string FileHandler::resolveAgentWorkspacePath(const std::string& filename) const {
+    return agentWorkspacePath(filename, false);
+}
+
+std::string FileHandler::agentWorkspacePath(const std::string& filename, bool create) const {
     std::string workspaceOverride = getEnvOrEmpty("THOTH_WORKSPACE_PATH");
     fs::path workspace = workspaceOverride.empty()
         ? fs::path(getProjectRoot()) / "agent_workspace"
         : fs::path(workspaceOverride);
 
-    fs::create_directories(workspace);
+    if (create) {
+        fs::create_directories(workspace);
+    }
 
     if (!filename.empty()) {
         workspace /= filename;
@@ -53,12 +63,22 @@ std::string FileHandler::getAgentWorkspacePath(const std::string& filename) cons
 }
 
 std::string FileHandler::getLogsPath(const std::string& filename) const {
+    return logsPath(filename, true);
+}
+
+std::string FileHandler::resolveLogsPath(const std::string& filename) const {
+    return logsPath(filename, false);
+}
+
+std::string FileHandler::logsPath(const std::string& filename, bool create) const {
     std::string logsOverride = getEnvOrEmpty("THOTH_LOGS_PATH");
     fs::path logs = logsOverride.empty()
         ? fs::path(getProjectRoot()) / "logs"
         : fs::path(logsOverride);
 
-    fs::create_directories(logs);
+    if (create) {
+        fs::create_directories(logs);
+    }
 
     if (!filename.empty()) {
         logs /= filename;

@@ -9,7 +9,11 @@
 
 #include "../include/plan.h"
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
+#include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -46,6 +50,27 @@ nlohmann::json measuredNumber(double value) {
 
 nlohmann::json measuredInt(int value) {
     return nlohmann::json{{"state", kMeasured}, {"value", value}};
+}
+
+constexpr const char* kRetrievalCountMissing = "retrieval_step_count_missing";
+
+bool validChunkCount(const nlohmann::json& result) {
+    if (!result.contains("retrieved_chunk_count")) return false;
+    const auto& count = result["retrieved_chunk_count"];
+    if (!count.is_number_integer()) return false;
+    if (count.is_number_unsigned()) {
+        return count.get<std::uint64_t>()
+            <= static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    }
+    const auto value = count.get<std::int64_t>();
+    return value >= 0 && value <= std::numeric_limits<int>::max();
+}
+
+nlohmann::json observedPartialCount(bool any, int value) {
+    nlohmann::json out = any ? measuredInt(value) : observation(kUnmeasured);
+    out["complete_total"] = false;
+    out["source"] = "plan_attempt_records";
+    return out;
 }
 
 bool stepIdsContainPrefix(const nlohmann::json& call, const std::string& prefix) {
@@ -293,6 +318,11 @@ struct AttemptBuild {
     std::vector<nlohmann::json> embedding_calls;
     bool duplicate_trajectory = false;
     bool duplicate_metrics = false;
+    bool unrecorded_successor = false;
+    std::string linked_predecessor_plan_id;
+    std::string linked_predecessor_trajectory_id;
+    std::vector<PredecessorLink> links;
+    std::vector<std::string> conflicting_predecessors;
 };
 
 nlohmann::json projectAttempt(const AttemptBuild& attempt) {
@@ -328,7 +358,12 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     if (capture) {
         predecessor_plan_id = stringField(*capture, "predecessor_plan_id");
         predecessor_trajectory_id = stringField(*capture, "predecessor_trajectory_id");
+    } else if (attempt.unrecorded_successor) {
+        predecessor_plan_id = attempt.linked_predecessor_plan_id;
+        predecessor_trajectory_id = attempt.linked_predecessor_trajectory_id;
     }
+    // Conflicting links still show that this plan is a successor.
+    const bool is_successor = !predecessor_plan_id.empty() || attempt.unrecorded_successor;
     out["predecessor_plan_id"] = predecessor_plan_id;
     out["predecessor_trajectory_id"] = predecessor_trajectory_id;
     out["revision_is_same_attempt"] = true;
@@ -389,6 +424,8 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     nlohmann::json delivery = nlohmann::json::object();
     bool saw_retrieval = false;
     int retrieved = 0;
+    int counted_retrieval_steps = 0;
+    int uncounted_retrieval_steps = 0;
     bool saw_llm = false;
     bool saw_included = false;
     int included = 0;
@@ -402,9 +439,11 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
             if (type == static_cast<int>(StepType::RETRIEVAL)
                 || result.contains("retrieved_chunk_count")) {
                 saw_retrieval = true;
-                if (result.contains("retrieved_chunk_count")
-                    && result["retrieved_chunk_count"].is_number_integer()) {
+                if (validChunkCount(result)) {
                     retrieved += result["retrieved_chunk_count"].get<int>();
+                    ++counted_retrieval_steps;
+                } else {
+                    ++uncounted_retrieval_steps;
                 }
             }
             if (type == static_cast<int>(StepType::LLM) || result.contains("included_evidence")
@@ -422,18 +461,8 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
             }
         }
     }
-    if (!attempt.retrieval_diagnostics.empty()) {
-        saw_retrieval = true;
-        if (retrieved == 0) {
-            for (const auto& row : attempt.retrieval_diagnostics) {
-                const nlohmann::json* diag = objectField(row, "diagnostics");
-                const nlohmann::json& src = diag ? *diag : row;
-                if (src.contains("chunks_retrieved") && src["chunks_retrieved"].is_number_integer()) {
-                    retrieved += src["chunks_retrieved"].get<int>();
-                }
-            }
-        }
-    }
+    // Retrieval diagnostics are joined only. chunks_retrieved counts candidates
+    // before the top-k cut, so it never supplies a delivered count.
     const bool metrics_partial =
         attempt.has_metrics && boolField(attempt.metrics, "metrics_partial");
     const bool trajectory_steps_known =
@@ -442,13 +471,21 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     if (!saw_retrieval && attempt.has_metrics && !metrics_partial
         && attempt.metrics.contains("retrieved_chunk_count")
         && attempt.metrics["retrieved_chunk_count"].is_number_integer()
-        && predecessor_plan_id.empty()) {
+        && !is_successor) {
         // Metrics retrieved_chunk_count is attempt-local only when this plan has no predecessor.
         // Successor metrics may already include predecessor retrievals.
         // Partial metrics never become a complete computational count.
         delivery["retrieved_chunk_count"] =
             measuredInt(attempt.metrics["retrieved_chunk_count"].get<int>());
         delivery["retrieved_chunk_count_source"] = "cognitive_metrics";
+    } else if (uncounted_retrieval_steps > 0) {
+        // Cognitive metrics skip uncounted steps too, so they cannot fill this gap.
+        delivery["retrieved_chunk_count"] = observation(kUnmeasured);
+        delivery["retrieved_chunk_count"]["reason"] = kRetrievalCountMissing;
+        delivery["observed_retrieved_chunk_count"] =
+            observedPartialCount(counted_retrieval_steps > 0, retrieved);
+        delivery["observed_retrieved_chunk_count"]["counted_steps"] = counted_retrieval_steps;
+        delivery["observed_retrieved_chunk_count"]["uncounted_steps"] = uncounted_retrieval_steps;
     } else if (saw_retrieval) {
         delivery["retrieved_chunk_count"] = measuredInt(retrieved);
         delivery["retrieved_chunk_count_source"] = "plan_attempt_records";
@@ -719,7 +756,7 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
         } else {
             cost["reason"] = "token_total_absent_or_zero";
         }
-        if (!predecessor_plan_id.empty()) {
+        if (is_successor) {
             cost["counters_may_span_predecessors"] = true;
         }
     }
@@ -916,12 +953,80 @@ nlohmann::json project(const Sources& sources) {
         }
     }
 
+    const bool assembly = sources.assembly_fields || sources.trajectories_load.recorded
+        || !sources.unrecorded_successors.empty();
+    std::string trajectory_issue;
+    if (sources.trajectories_load.recorded && !sources.trajectories_load.complete()) {
+        trajectory_issue = sources.trajectories_load.available
+            ? "trajectory_source_incomplete"
+            : "trajectory_source_unavailable";
+    }
+
+    std::map<std::string, std::vector<PredecessorLink>> links_by_successor;
+    for (const auto& successor : sources.unrecorded_successors) {
+        if (successor.plan_id.empty()) continue;
+        const auto existing = attempts.find(successor.plan_id);
+        if (existing != attempts.end() && existing->second.has_trajectory) continue;
+        for (auto link : successor.links) {
+            if (link.predecessor_plan_id.empty()) {
+                link.predecessor_plan_id = stripTrajPrefix(link.predecessor_trajectory_id);
+            }
+            if (link.predecessor_plan_id.empty()) continue;
+            links_by_successor[successor.plan_id].push_back(link);
+        }
+    }
+    for (auto& [plan_id, links] : links_by_successor) {
+        std::sort(links.begin(), links.end(), [](const auto& a, const auto& b) {
+            if (a.source != b.source) return a.source < b.source;
+            if (a.predecessor_plan_id != b.predecessor_plan_id) {
+                return a.predecessor_plan_id < b.predecessor_plan_id;
+            }
+            return a.predecessor_trajectory_id < b.predecessor_trajectory_id;
+        });
+        std::set<std::string> plan_ids;
+        std::set<std::string> trajectory_ids;
+        for (const auto& link : links) {
+            plan_ids.insert(link.predecessor_plan_id);
+            if (!link.predecessor_trajectory_id.empty()) {
+                trajectory_ids.insert(link.predecessor_trajectory_id);
+            }
+        }
+        auto& attempt = ensure(plan_id);
+        attempt.unrecorded_successor = true;
+        attempt.links = links;
+        if (plan_ids.size() > 1 || trajectory_ids.size() > 1) {
+            // Attach to no candidate. Every candidate lifecycle is marked incomplete.
+            attempt.conflicting_predecessors.assign(plan_ids.begin(), plan_ids.end());
+        } else {
+            attempt.linked_predecessor_plan_id = *plan_ids.begin();
+            if (!trajectory_ids.empty()) {
+                attempt.linked_predecessor_trajectory_id = *trajectory_ids.begin();
+            }
+        }
+    }
+
     nlohmann::json attempt_json = nlohmann::json::array();
     std::unordered_map<std::string, nlohmann::json> projected;
     std::unordered_map<std::string, std::string> predecessor_of;
     std::unordered_map<std::string, std::vector<std::string>> children_of;
     for (auto& entry : attempts) {
         nlohmann::json item = projectAttempt(entry.second);
+        if (assembly) {
+            const AttemptBuild& build = entry.second;
+            item["record_origin"] = build.has_trajectory ? "trajectory"
+                : build.unrecorded_successor ? "unrecorded_successor" : "log_only";
+            if (build.unrecorded_successor) {
+                nlohmann::json links = nlohmann::json::array();
+                for (const auto& link : build.links) {
+                    links.push_back({{"source", link.source},
+                                     {"predecessor_plan_id", link.predecessor_plan_id},
+                                     {"predecessor_trajectory_id",
+                                      link.predecessor_trajectory_id}});
+                }
+                item["predecessor_links"] = links;
+                item["predecessor_links_conflict"] = !build.conflicting_predecessors.empty();
+            }
+        }
         predecessor_of[entry.first] = item.value("predecessor_plan_id", "");
         projected[entry.first] = item;
     }
@@ -936,6 +1041,15 @@ nlohmann::json project(const Sources& sources) {
         std::unordered_set<std::string> seen;
         while (true) {
             if (!seen.insert(current).second) {
+                if (assembly) {
+                    // Every start node that reaches this cycle reports the same root.
+                    std::string lowest = current;
+                    for (std::string node = predecessor_of[current]; node != current;
+                         node = predecessor_of[node]) {
+                        lowest = std::min(lowest, node);
+                    }
+                    return std::pair<std::string, std::string>{lowest, "cycle"};
+                }
                 return std::pair<std::string, std::string>{current, "cycle"};
             }
             const std::string pred = predecessor_of[current];
@@ -959,6 +1073,27 @@ nlohmann::json project(const Sources& sources) {
         }
         if (children_of[entry.first].size() > 1) {
             lineage_issue[root.first] = "ambiguous_successors";
+        }
+    }
+
+    std::unordered_map<std::string, std::set<std::string>> assembly_issues;
+    std::unordered_map<std::string, std::set<std::string>> conflicts_of_root;
+    if (assembly) {
+        for (auto& [pred, kids] : children_of) std::sort(kids.begin(), kids.end());
+        for (const auto& entry : links_by_successor) {
+            const std::string& plan_id = entry.first;
+            const std::string root = findRoot(plan_id).first;
+            assembly_issues[root].insert("successor_trajectory_missing");
+            const auto& candidates = attempts[plan_id].conflicting_predecessors;
+            if (candidates.empty()) continue;
+            assembly_issues[root].insert("conflicting_predecessor_links");
+            conflicts_of_root[root].insert(plan_id);
+            for (const auto& candidate : candidates) {
+                if (!projected.count(candidate)) continue;
+                const std::string candidate_root = findRoot(candidate).first;
+                assembly_issues[candidate_root].insert("conflicting_predecessor_links");
+                conflicts_of_root[candidate_root].insert(plan_id);
+            }
         }
     }
 
@@ -988,7 +1123,46 @@ nlohmann::json project(const Sources& sources) {
         nlohmann::json ids = nlohmann::json::array();
         for (const auto& id : chain) ids.push_back(id);
         life["plan_ids"] = ids;
-        const std::string issue = lineage_issue.count(root) ? lineage_issue[root] : "";
+        std::string issue = lineage_issue.count(root) ? lineage_issue[root] : "";
+        std::vector<std::string> members;
+        bool terminal_unknown = false;
+        if (assembly) {
+            std::vector<std::string> issues;
+            if (!issue.empty()) issues.push_back(issue);
+            const auto& extra = assembly_issues[root];
+            for (const char* name : {"conflicting_predecessor_links",
+                                     "successor_trajectory_missing"}) {
+                if (extra.count(name)) {
+                    issues.push_back(name);
+                    terminal_unknown = true;
+                }
+            }
+            if (!trajectory_issue.empty()) issues.push_back(trajectory_issue);
+            if (!issues.empty()) issue = issues.front();
+            life["lineage_issues"] = issues;
+
+            // Depth-first from the root, children in sorted order.
+            std::unordered_set<std::string> visited;
+            std::vector<std::string> stack{root};
+            while (!stack.empty()) {
+                const std::string node = stack.back();
+                stack.pop_back();
+                if (!visited.insert(node).second) continue;
+                members.push_back(node);
+                const auto& kids = children_of[node];
+                stack.insert(stack.end(), kids.rbegin(), kids.rend());
+            }
+            life["member_plan_ids"] = members;
+            if (conflicts_of_root.count(root)) {
+                nlohmann::json conflicts = nlohmann::json::array();
+                for (const auto& plan_id : conflicts_of_root[root]) {
+                    conflicts.push_back(
+                        {{"successor_plan_id", plan_id},
+                         {"predecessor_links", projected[plan_id]["predecessor_links"]}});
+                }
+                life["predecessor_link_conflicts"] = conflicts;
+            }
+        }
         life["lineage_complete"] = issue.empty();
         life["lineage_issue"] = issue;
         const std::string terminal = chain.empty() ? root : chain.back();
@@ -997,6 +1171,20 @@ nlohmann::json project(const Sources& sources) {
         life["execution_success"] = terminal_attempt["execution_success"];
         life["objective_satisfaction"] = terminal_attempt["objective_satisfaction"];
         life["learning_value"] = terminal_attempt["learning_value"];
+        if (terminal_unknown) {
+            const std::string reason = assembly_issues[root].count("conflicting_predecessor_links")
+                ? "conflicting_predecessor_links" : "successor_trajectory_missing";
+            life["execution_success"] = observation(kUnmeasured);
+            life["execution_success"]["kind"] = "execution_success";
+            life["execution_success"]["mechanical_success_score"] = observation(kUnmeasured);
+            life["execution_success"]["reason"] = reason;
+            for (const auto& [key, axis] :
+                 {std::pair<const char*, const char*>{"objective_satisfaction", "goal_satisfaction"},
+                  std::pair<const char*, const char*>{"learning_value", "learning_value"}}) {
+                life[key] = projectAxis(nullptr, axis);
+                life[key]["reason"] = reason;
+            }
+        }
 
         nlohmann::json retrieval = observation(kUnmeasured);
         const AttemptBuild& terminal_build = attempts[terminal];
@@ -1004,8 +1192,34 @@ nlohmann::json project(const Sources& sources) {
             terminal_build.has_metrics && boolField(terminal_build.metrics, "metrics_partial");
         life["metrics_partial"] = terminal_metrics_partial;
         life["lineage_complete_implies_complete_computational_measurements"] = false;
+        bool retrieval_gap = false;
+        bool retrieval_observed = false;
+        int observed_retrieved = 0;
+        for (const auto& id : (assembly ? members : chain)) {
+            const auto& del = projected[id]["retrieval_delivery"];
+            const auto& total = del["retrieved_chunk_count"];
+            if (del.contains("observed_retrieved_chunk_count")) {
+                retrieval_gap = true;
+                const auto& observed = del["observed_retrieved_chunk_count"];
+                if (observed.value("state", "") == kMeasured) {
+                    retrieval_observed = true;
+                    observed_retrieved += observed.value("value", 0);
+                }
+            } else if (total.value("state", "") == kMeasured
+                       && del.value("retrieved_chunk_count_source", "")
+                              == "plan_attempt_records") {
+                retrieval_observed = true;
+                observed_retrieved += total.value("value", 0);
+            }
+        }
+        if (retrieval_gap) {
+            life["observed_retrieved_chunk_count"] =
+                observedPartialCount(retrieval_observed, observed_retrieved);
+        }
         if (terminal_metrics_partial) {
             retrieval["reason"] = "metrics_partial";
+        } else if (retrieval_gap && issue.empty()) {
+            retrieval["reason"] = kRetrievalCountMissing;
         } else if (!metrics_integrity_failed && issue.empty() && terminal_build.has_metrics
             && terminal_build.metrics.contains("retrieved_chunk_count")
             && terminal_build.metrics["retrieved_chunk_count"].is_number_integer()) {
@@ -1169,6 +1383,23 @@ nlohmann::json project(const Sources& sources) {
          sourceLoadJson(sources.embedding_calls_load, sources.loads_recorded)},
         {"clean_source_establishes_telemetry_completeness", false},
     };
+
+    if (sources.trajectories_load.recorded) {
+        const auto& load = sources.trajectories_load;
+        source_status["trajectories_supplied"] = load.available;
+        source_status["trajectories"] = {
+            {"path", load.path},
+            {"availability", !load.available ? "unavailable"
+                             : load.complete() ? "available" : "incomplete"},
+            {"complete", load.complete()},
+            {"expected_rows", load.available ? nlohmann::json(load.expected_rows)
+                                             : nlohmann::json(nullptr)},
+            {"loaded_rows", load.loaded_rows},
+            {"skipped_malformed", load.skipped_malformed},
+            {"skipped_missing_id", load.skipped_missing_id},
+            {"error", load.error},
+        };
+    }
 
     return nlohmann::json{
         {"schema", "thoth.lifecycle_observation.f1"},

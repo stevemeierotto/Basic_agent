@@ -118,6 +118,8 @@ public:
      * Precedence: THOTH_COGNITIVE_METRICS_LOG > THOTH_LOGS_PATH > {projectRoot}/logs
      */
     static std::string resolveLogFilePath();
+    /** Same path as resolveLogFilePath(), without creating the logs directory. */
+    static std::string resolveLogFilePathReadOnly();
 
 private:
     CognitiveMetricsLogger();

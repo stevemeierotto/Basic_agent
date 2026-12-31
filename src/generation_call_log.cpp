@@ -26,14 +26,22 @@ bool containsForbiddenText(const nlohmann::json& line) {
 
 } // namespace
 
-std::string GenerationCallLog::logFilePath() {
+static std::string resolveSharedLogPath(bool create) {
     if (const char* overridePath = std::getenv("THOTH_GENERATION_CALLS_LOG")) {
         if (*overridePath) {
             return overridePath;
         }
     }
     FileHandler fh;
-    return fh.getLogsPath("generation_calls.jsonl");
+    return create ? fh.getLogsPath("generation_calls.jsonl") : fh.resolveLogsPath("generation_calls.jsonl");
+}
+
+std::string GenerationCallLog::logFilePath() {
+    return resolveSharedLogPath(true);
+}
+
+std::string GenerationCallLog::logFilePathReadOnly() {
+    return resolveSharedLogPath(false);
 }
 
 bool GenerationCallLog::append(const GenerationOutcome& outcome, const GenerationRecordFields& fields) {

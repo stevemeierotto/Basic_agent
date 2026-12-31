@@ -11,6 +11,7 @@
 #include "../include/engine_runtime.h"
 #include "../include/fixed_evidence_goal_run.h"
 #include "../include/fixed_plan_run.h"
+#include "../include/lifecycle_assembly.h"
 #include "../include/plan.h"
 #include "../include/runtime_bootstrap.h"
 #include "../include/workspace_index_run.h"
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <exception>
 #include <ctime>
 #include <iostream>
 #include <optional>
@@ -85,6 +87,7 @@ void printUsage(std::ostream& out) {
         << "       thoth-engine --fixed-evidence-goal PATH --evidence-directory DIR\n"
         << "                    [--fixed-plan PLAN.json]\n"
         << "       thoth-engine --index-directory PATH\n"
+        << "       thoth-engine --inspect-lifecycle ID\n"
         << "       thoth-engine --serve [--bind HOST] [--port PORT]\n"
         << "       thoth-engine\n"
         << "\n"
@@ -99,6 +102,8 @@ void printUsage(std::ostream& out) {
         << "                            Invalid plans fail closed (no live planning).\n"
         << "  --index-directory         Index one workspace directory, save\n"
         << "                            rag_index.bin, and exit\n"
+        << "  --inspect-lifecycle       Print one goal lifecycle as JSON without\n"
+        << "                            starting the engine\n"
         << "  --serve                   Run HTTP API server (Plan F)\n"
         << "\n"
         << "Fixed-evidence goal:\n"
@@ -126,6 +131,13 @@ void printUsage(std::ostream& out) {
         << "  workspace. The process loads the existing GRAG index, indexes PATH,\n"
         << "  saves rag_index.bin, and exits. It does not run a goal.\n"
         << "\n"
+        << "Lifecycle inspection:\n"
+        << "  ID is a plan id or trajectory id. Stop the engine that owns the\n"
+        << "  workspace first. Reads a temporary copy of memory.db and the\n"
+        << "  telemetry logs. Source files are not modified and no inference runs.\n"
+        << "  Exit codes: 0 found, 1 usage or internal error, 2 not found,\n"
+        << "  3 indeterminate (id absent and trajectories unreadable or incomplete).\n"
+        << "\n"
         << "HTTP server options (--serve):\n"
         << "  --bind HOST   Bind address (default: 127.0.0.1)\n"
         << "  --port PORT   Listen port (default: 8090)\n"
@@ -148,6 +160,8 @@ struct CliOptions {
     std::optional<std::string> evidenceDirectory;
     std::optional<std::string> fixedPlan;
     std::optional<std::string> indexDirectory;
+    std::optional<std::string> inspectLifecycle;
+    bool httpOptionGiven = false;
     Thoth::EngineHttpConfig http_config = Thoth::engineHttpConfigFromEnvironment();
     bool error = false;
 };
@@ -184,6 +198,7 @@ CliOptions parseArgs(int argc, char** argv) {
                 return options;
             }
             options.http_config.bind_host = argv[++i];
+            options.httpOptionGiven = true;
             continue;
         }
         if (arg == "--port") {
@@ -192,6 +207,7 @@ CliOptions parseArgs(int argc, char** argv) {
                 options.error = true;
                 return options;
             }
+            options.httpOptionGiven = true;
             if (!parsePort(argv[++i], options.http_config.port)) {
                 std::cerr << "thoth-engine: invalid --port value\n";
                 options.error = true;
@@ -265,11 +281,34 @@ CliOptions parseArgs(int argc, char** argv) {
             continue;
         }
 
+        if (arg == "--inspect-lifecycle") {
+            if (options.inspectLifecycle) {
+                std::cerr << "thoth-engine: one lifecycle id per process\n";
+                options.error = true;
+                return options;
+            }
+            if (i + 1 >= argc || argv[i + 1][0] == '\0'
+                || std::string(argv[i + 1]).rfind("--", 0) == 0) {
+                std::cerr << "thoth-engine: --inspect-lifecycle requires a plan or trajectory id\n";
+                options.error = true;
+                return options;
+            }
+            options.inspectLifecycle = argv[++i];
+            continue;
+        }
+
         std::cerr << "thoth-engine: unknown argument: " << arg << '\n';
         options.error = true;
         return options;
     }
 
+    if (options.inspectLifecycle
+        && (options.serve || options.executePrompt || options.fixedEvidenceGoal
+            || options.evidenceDirectory || options.fixedPlan || options.indexDirectory
+            || options.httpOptionGiven)) {
+        std::cerr << "thoth-engine: --inspect-lifecycle cannot be combined with other modes or options\n";
+        options.error = true;
+    }
     if (options.serve && options.executePrompt) {
         std::cerr << "thoth-engine: --serve cannot be combined with --execute\n";
         options.error = true;
@@ -313,6 +352,25 @@ int main(int argc, char** argv) {
         Thoth::logResolvedRuntimeConfig(nullptr);
         std::cout << "thoth-engine " << THOTH_ENGINE_VERSION << '\n';
         return 0;
+    }
+
+    if (options.inspectLifecycle) {
+        try {
+            const auto inspection =
+                Thoth::LifecycleAssembly::inspectLifecycle(*options.inspectLifecycle);
+            std::cout << Thoth::LifecycleAssembly::serializeInspection(inspection.document)
+                      << std::endl;
+            if (!std::cout) {
+                std::cerr << "thoth-engine: could not write lifecycle inspection output\n";
+                return Thoth::LifecycleAssembly::kExitError;
+            }
+            return inspection.exit_code;
+        } catch (const std::exception& ex) {
+            std::cerr << "thoth-engine: lifecycle inspection failed: " << ex.what() << '\n';
+        } catch (...) {
+            std::cerr << "thoth-engine: lifecycle inspection failed\n";
+        }
+        return Thoth::LifecycleAssembly::kExitError;
     }
 
     if (!options.executePrompt && !options.serve && !options.fixedEvidenceGoal

@@ -17,6 +17,8 @@ public:
     static bool append(const GenerationOutcome& outcome, const GenerationRecordFields& fields);
 
     static std::string logFilePath();
+    /** Same path as logFilePath(), without creating the logs directory. */
+    static std::string logFilePathReadOnly();
 };
 
 } // namespace Thoth
