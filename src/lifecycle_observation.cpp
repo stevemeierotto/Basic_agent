@@ -7,7 +7,9 @@
  */
 #include "../include/lifecycle_observation.h"
 
+#include "../include/alp_sha256.h"
 #include "../include/assessment_continuation.h"
+#include "../include/experience_capture.h"
 #include "../include/information_requirement.h"
 #include "../include/plan.h"
 
@@ -540,6 +542,653 @@ nlohmann::json withheldF51(const nlohmann::json& source, const std::string& reas
     return out;
 }
 
+nlohmann::json storedStepResult(const nlohmann::json& step) {
+    if (!step.is_object() || !step.contains("result") || !step["result"].is_object()) {
+        return nlohmann::json::object();
+    }
+    return step["result"];
+}
+
+const nlohmann::json* retrievalChunksArray(const nlohmann::json& result) {
+    if (result.contains("data") && result["data"].is_object()
+        && result["data"].contains("chunks") && result["data"]["chunks"].is_array()) {
+        return &result["data"]["chunks"];
+    }
+    if (result.contains("chunks") && result["chunks"].is_array()) {
+        return &result["chunks"];
+    }
+    return nullptr;
+}
+
+std::string occurrenceKey(const std::string& source_step_id, int chunk_index,
+                          const std::string& content_sha256) {
+    return source_step_id + "\n" + std::to_string(chunk_index) + "\n" + content_sha256;
+}
+
+nlohmann::json occurrenceJson(const std::string& source_step_id, int chunk_index,
+                              const std::string& content_sha256, const std::string& file,
+                              bool eligible) {
+    nlohmann::json out = {
+        {"source_step_id", source_step_id},
+        {"chunk_index", chunk_index},
+        {"eligible_for_delivery", eligible},
+    };
+    if (!content_sha256.empty()) {
+        out["content_sha256"] = content_sha256;
+    }
+    if (!file.empty()) {
+        out["file"] = file;
+    }
+    return out;
+}
+
+std::string toolNameFromStep(const nlohmann::json& step, const nlohmann::json& result) {
+    const std::string from_result = stringField(result, "tool");
+    if (!from_result.empty()) {
+        return from_result;
+    }
+    if (step.contains("tool")) {
+        if (step["tool"].is_string()) {
+            return step["tool"].get<std::string>();
+        }
+        if (step["tool"].is_object()) {
+            const std::string named = stringField(step["tool"], "name");
+            if (!named.empty()) {
+                return named;
+            }
+        }
+    }
+    if (step.contains("payload") && step["payload"].is_object()) {
+        return stringField(step["payload"], "tool");
+    }
+    return {};
+}
+
+void collectDeclaredDependsOn(const nlohmann::json& trajectory, const std::string& step_id,
+                              nlohmann::json& out) {
+    std::vector<nlohmann::json> matches;
+    auto consider_plan = [&](const nlohmann::json& plan) {
+        if (!plan.is_object() || !plan.contains("steps") || !plan["steps"].is_array()) {
+            return;
+        }
+        for (const auto& step : plan["steps"]) {
+            if (step.is_object() && stringField(step, "step_id") == step_id) {
+                matches.push_back(step);
+            }
+        }
+    };
+    if (trajectory.contains("plan_initial")) {
+        consider_plan(trajectory["plan_initial"]);
+    }
+    if (trajectory.contains("revisions") && trajectory["revisions"].is_array()) {
+        for (const auto& revision : trajectory["revisions"]) {
+            consider_plan(revision);
+        }
+    }
+    if (matches.empty()) {
+        out = observation(kUnmeasured);
+        out["reason"] = "declared_dependency_not_recorded";
+        return;
+    }
+    nlohmann::json first = matches.front().contains("depends_on")
+        ? matches.front()["depends_on"] : nlohmann::json::array();
+    if (!first.is_array()) {
+        out = observation(kUnmeasured);
+        out["reason"] = "declared_dependency_malformed";
+        return;
+    }
+    for (std::size_t i = 1; i < matches.size(); ++i) {
+        nlohmann::json next = matches[i].contains("depends_on")
+            ? matches[i]["depends_on"] : nlohmann::json::array();
+        if (next != first) {
+            out = observation(kUnmeasured);
+            out["reason"] = "declared_dependency_ambiguous";
+            return;
+        }
+    }
+    out = first;
+}
+
+nlohmann::json unmeasuredContribution(const char* reason) {
+    nlohmann::json out = observation(kUnmeasured);
+    out["reason"] = reason;
+    return out;
+}
+
+nlohmann::json projectF52(bool has_trajectory, const nlohmann::json& trajectory) {
+    nlohmann::json out = nlohmann::json::object();
+    out["semantic_reliance"] = unmeasuredContribution("delivery_is_not_reliance");
+    out["actual_contribution"] = unmeasuredContribution("delivery_is_not_contribution");
+
+    nlohmann::json acquisition = observation(kUnmeasured);
+    nlohmann::json delivery = observation(kUnmeasured);
+    nlohmann::json omission = observation(kUnmeasured);
+    nlohmann::json operations = observation(kUnmeasured);
+    if (!has_trajectory || !trajectory.contains("steps")
+        || !trajectory["steps"].is_array()) {
+        acquisition["reason"] = "trajectory_steps_absent";
+        delivery["reason"] = "trajectory_steps_absent";
+        omission["reason"] = "trajectory_steps_absent";
+        operations["reason"] = "trajectory_steps_absent";
+        out["information_acquisition"] = acquisition;
+        out["information_delivery"] = delivery;
+        out["information_omission"] = omission;
+        out["operation_records"] = operations;
+        return out;
+    }
+
+    const auto& steps = trajectory["steps"];
+    nlohmann::json acquired_steps = nlohmann::json::array();
+    std::vector<nlohmann::json> occurrences;
+    std::unordered_map<std::string, nlohmann::json> occurrence_by_key;
+    bool saw_retrieval = false;
+    bool acquisition_complete = true;
+    nlohmann::json acquisition_reasons = nlohmann::json::array();
+
+    auto note_acquisition_gap = [&](const char* reason) {
+        acquisition_complete = false;
+        for (const auto& existing : acquisition_reasons) {
+            if (existing == reason) return;
+        }
+        acquisition_reasons.push_back(reason);
+    };
+
+    for (const auto& step : steps) {
+        if (!step.is_object()) {
+            continue;
+        }
+        const auto result = storedStepResult(step);
+        const int type = stepType(step);
+        if (type != static_cast<int>(StepType::RETRIEVAL)
+            && !result.contains("retrieved_chunk_count")) {
+            continue;
+        }
+        saw_retrieval = true;
+        const std::string step_id = stringField(step, "step_id");
+        nlohmann::json acquired = nlohmann::json::object();
+        acquired["step_id"] = step_id;
+        if (validChunkCount(result)) {
+            acquired["retrieved_chunk_count"] =
+                measuredInt(result["retrieved_chunk_count"].get<int>());
+        } else {
+            acquired["retrieved_chunk_count"] = observation(kUnmeasured);
+            acquired["retrieved_chunk_count"]["reason"] = kRetrievalCountMissing;
+            note_acquisition_gap("retrieval_step_count_missing");
+        }
+        const nlohmann::json* chunks = retrievalChunksArray(result);
+        nlohmann::json chunk_rows = nlohmann::json::array();
+        if (!chunks) {
+            acquired["chunks"] = observation(kUnmeasured);
+            acquired["chunks"]["reason"] = "acquisition_chunks_absent";
+            note_acquisition_gap("acquisition_chunks_absent");
+        } else {
+            if (validChunkCount(result)
+                && result["retrieved_chunk_count"].get<int>()
+                    != static_cast<int>(chunks->size())) {
+                acquired["count_content_mismatch"] = true;
+                note_acquisition_gap("count_content_mismatch");
+            }
+            for (std::size_t i = 0; i < chunks->size(); ++i) {
+                const auto& chunk = (*chunks)[i];
+                nlohmann::json row = {
+                    {"source_step_id", step_id},
+                    {"chunk_index", static_cast<int>(i)},
+                };
+                if (!chunk.is_object()) {
+                    row["state"] = kUnmeasured;
+                    row["reason"] = "malformed_chunk";
+                    note_acquisition_gap("malformed_chunk");
+                    chunk_rows.push_back(std::move(row));
+                    continue;
+                }
+                const std::string file = stringField(chunk, "file");
+                if (!file.empty()) row["file"] = file;
+                if (!chunk.contains("content") || !chunk["content"].is_string()) {
+                    row["state"] = kUnmeasured;
+                    row["reason"] = "chunk_content_absent";
+                    row["eligible_for_delivery"] = false;
+                    note_acquisition_gap("chunk_content_absent");
+                    chunk_rows.push_back(std::move(row));
+                    continue;
+                }
+                const std::string content = chunk["content"].get<std::string>();
+                const bool eligible = !content.empty();
+                row["eligible_for_delivery"] = eligible;
+                if (!eligible) {
+                    row["state"] = kMeasured;
+                    row["content_sha256"] = "";
+                    chunk_rows.push_back(row);
+                    occurrences.push_back(row);
+                    continue;
+                }
+                const std::string hash = sha256Hex(content);
+                row["state"] = kMeasured;
+                row["content_sha256"] = hash;
+                occurrence_by_key[occurrenceKey(step_id, static_cast<int>(i), hash)] = row;
+                occurrences.push_back(row);
+                chunk_rows.push_back(std::move(row));
+            }
+            acquired["chunks"] = chunk_rows;
+            acquired["observed_chunk_count"] = static_cast<int>(chunks->size());
+        }
+        acquired_steps.push_back(std::move(acquired));
+    }
+
+    if (!saw_retrieval) {
+        acquisition = observation(kInapplicable);
+        acquisition["reason"] = "no_retrieval_step_recorded";
+    } else {
+        acquisition["state"] = acquisition_complete ? kMeasured : kUnmeasured;
+        if (!acquisition_complete) {
+            acquisition["reason"] = "acquisition_incomplete";
+            acquisition["incomplete_reasons"] = acquisition_reasons;
+        }
+        acquisition["complete_total"] = acquisition_complete;
+        acquisition["steps"] = acquired_steps;
+        acquisition["observed_occurrences"] = occurrences;
+    }
+
+    nlohmann::json delivery_steps = nlohmann::json::array();
+    nlohmann::json omission_steps = nlohmann::json::array();
+    bool saw_llm = false;
+    bool delivery_complete = true;
+    bool omission_complete = acquisition_complete;
+    nlohmann::json delivery_reasons = nlohmann::json::array();
+    auto note_delivery_gap = [&](const char* reason) {
+        delivery_complete = false;
+        omission_complete = false;
+        for (const auto& existing : delivery_reasons) {
+            if (existing == reason) return;
+        }
+        delivery_reasons.push_back(reason);
+    };
+
+    std::unordered_set<std::string> prior_occurrence_keys;
+    std::vector<nlohmann::json> prior_occurrences;
+    for (const auto& step : steps) {
+        if (!step.is_object()) {
+            continue;
+        }
+        const auto result = storedStepResult(step);
+        const int type = stepType(step);
+        if (type == static_cast<int>(StepType::RETRIEVAL)
+            || result.contains("retrieved_chunk_count")) {
+            const std::string step_id = stringField(step, "step_id");
+            const nlohmann::json* chunks = retrievalChunksArray(result);
+            if (chunks) {
+                for (std::size_t i = 0; i < chunks->size(); ++i) {
+                    const auto& chunk = (*chunks)[i];
+                    if (!chunk.is_object() || !chunk.contains("content")
+                        || !chunk["content"].is_string()) {
+                        continue;
+                    }
+                    const std::string content = chunk["content"].get<std::string>();
+                    nlohmann::json row = occurrenceJson(
+                        step_id, static_cast<int>(i),
+                        content.empty() ? std::string() : sha256Hex(content),
+                        stringField(chunk, "file"), !content.empty());
+                    prior_occurrences.push_back(row);
+                    if (!content.empty()) {
+                        prior_occurrence_keys.insert(
+                            occurrenceKey(step_id, static_cast<int>(i), sha256Hex(content)));
+                    }
+                }
+            }
+        }
+        if (type != static_cast<int>(StepType::LLM) && !result.contains("included_evidence")
+            && !result.contains("synthesis_context_truncated")) {
+            continue;
+        }
+        saw_llm = true;
+        nlohmann::json delivered = nlohmann::json::object();
+        delivered["step_id"] = stringField(step, "step_id");
+        if (result.contains("synthesis_context_truncated")
+            && result["synthesis_context_truncated"].is_boolean()) {
+            delivered["synthesis_context_truncated"] =
+                measuredBool(result["synthesis_context_truncated"].get<bool>());
+        } else {
+            delivered["synthesis_context_truncated"] = observation(kUnmeasured);
+        }
+        if (result.contains("synthesis_prompt_chars")
+            && result["synthesis_prompt_chars"].is_number_integer()) {
+            delivered["synthesis_prompt_chars"] =
+                measuredInt(result["synthesis_prompt_chars"].get<int>());
+        } else {
+            delivered["synthesis_prompt_chars"] = observation(kUnmeasured);
+        }
+        if (result.contains("synthesis_output_incomplete")
+            && result["synthesis_output_incomplete"].is_boolean()) {
+            delivered["synthesis_output_incomplete"] =
+                measuredBool(result["synthesis_output_incomplete"].get<bool>());
+        } else {
+            delivered["synthesis_output_incomplete"] = observation(kUnmeasured);
+        }
+
+        nlohmann::json omitted = nlohmann::json::object();
+        omitted["step_id"] = delivered["step_id"];
+        std::unordered_set<std::string> delivered_keys;
+        bool step_delivery_complete = true;
+        if (!result.contains("included_evidence")) {
+            delivered["included_evidence"] = observation(kUnmeasured);
+            delivered["included_evidence"]["reason"] = "included_evidence_absent";
+            delivered["state"] = kUnmeasured;
+            delivered["reason"] = "included_evidence_absent";
+            note_delivery_gap("included_evidence_absent");
+            step_delivery_complete = false;
+        } else if (!result["included_evidence"].is_array()) {
+            delivered["included_evidence"] = observation(kUnmeasured);
+            delivered["included_evidence"]["reason"] = "included_evidence_malformed";
+            delivered["state"] = kUnmeasured;
+            delivered["reason"] = "included_evidence_malformed";
+            note_delivery_gap("included_evidence_malformed");
+            step_delivery_complete = false;
+        } else {
+            nlohmann::json refs = nlohmann::json::array();
+            nlohmann::json delivered_hashes = nlohmann::json::array();
+            for (const auto& ref : result["included_evidence"]) {
+                nlohmann::json row = nlohmann::json::object();
+                if (!ref.is_object()) {
+                    row["state"] = kUnmeasured;
+                    row["reason"] = "malformed_delivery_reference";
+                    refs.push_back(std::move(row));
+                    note_delivery_gap("malformed_delivery_reference");
+                    step_delivery_complete = false;
+                    continue;
+                }
+                const std::string source_step_id = stringField(ref, "source_step_id");
+                const std::string hash = stringField(ref, "content_sha256");
+                const bool has_index = ref.contains("chunk_index")
+                    && ref["chunk_index"].is_number_integer();
+                row["source_step_id"] = source_step_id;
+                row["content_sha256"] = hash;
+                if (has_index) {
+                    row["chunk_index"] = ref["chunk_index"];
+                }
+                if (ref.contains("file") && ref["file"].is_string()) {
+                    row["file"] = ref["file"];
+                }
+                if (source_step_id.empty() || hash.empty() || !has_index) {
+                    row["state"] = kUnmeasured;
+                    row["reason"] = "malformed_delivery_reference";
+                    refs.push_back(std::move(row));
+                    note_delivery_gap("malformed_delivery_reference");
+                    step_delivery_complete = false;
+                    continue;
+                }
+                const int chunk_index = ref["chunk_index"].get<int>();
+                const std::string key = occurrenceKey(source_step_id, chunk_index, hash);
+                const auto resolved = ExperienceCapture::resolveIncludedEvidenceContent(
+                    trajectory, ref);
+                if (!occurrence_by_key.count(key) || !resolved) {
+                    row["state"] = kUnmeasured;
+                    row["reason"] = "unresolved_delivery_reference";
+                    refs.push_back(std::move(row));
+                    note_delivery_gap("unresolved_delivery_reference");
+                    step_delivery_complete = false;
+                    continue;
+                }
+                row["state"] = kMeasured;
+                row["resolved"] = true;
+                delivered_keys.insert(key);
+                delivered_hashes.push_back(hash);
+                refs.push_back(std::move(row));
+            }
+            delivered["included_evidence"] = refs;
+            delivered["state"] = step_delivery_complete ? kMeasured : kUnmeasured;
+            if (!step_delivery_complete) {
+                delivered["reason"] = "delivery_incomplete";
+            }
+            if (result.contains("cm1_included_content_sha256")) {
+                if (!result["cm1_included_content_sha256"].is_array()) {
+                    delivered["hash_list_agreement"] = observation(kUnmeasured);
+                    delivered["hash_list_agreement"]["reason"] = "hash_list_malformed";
+                    note_delivery_gap("hash_list_malformed");
+                    step_delivery_complete = false;
+                } else {
+                    std::vector<std::string> recorded;
+                    bool hashes_ok = true;
+                    for (const auto& item : result["cm1_included_content_sha256"]) {
+                        if (!item.is_string()) {
+                            hashes_ok = false;
+                            break;
+                        }
+                        recorded.push_back(item.get<std::string>());
+                    }
+                    std::vector<std::string> observed;
+                    for (const auto& item : delivered_hashes) {
+                        observed.push_back(item.get<std::string>());
+                    }
+                    if (!hashes_ok) {
+                        delivered["hash_list_agreement"] = observation(kUnmeasured);
+                        delivered["hash_list_agreement"]["reason"] = "hash_list_malformed";
+                        note_delivery_gap("hash_list_malformed");
+                    } else if (recorded != observed) {
+                        delivered["hash_list_agreement"] = measuredBool(false);
+                        delivered["hash_list_agreement"]["reason"] = "hash_list_conflict";
+                        delivered["authoritative_delivered_hashes"] = false;
+                        note_delivery_gap("hash_list_conflict");
+                        step_delivery_complete = false;
+                    } else {
+                        delivered["hash_list_agreement"] = measuredBool(true);
+                    }
+                }
+            }
+        }
+
+        nlohmann::json omitted_rows = nlohmann::json::array();
+        nlohmann::json delivered_rows = nlohmann::json::array();
+        for (const auto& occ : prior_occurrences) {
+            if (!occ.value("eligible_for_delivery", false)
+                || !occ.contains("content_sha256")
+                || occ["content_sha256"].get<std::string>().empty()) {
+                nlohmann::json row = occ;
+                row["relationship"] = "ineligible";
+                omitted_rows.push_back(std::move(row));
+                continue;
+            }
+            const std::string key = occurrenceKey(
+                occ["source_step_id"].get<std::string>(),
+                occ["chunk_index"].get<int>(),
+                occ["content_sha256"].get<std::string>());
+            if (delivered_keys.count(key)) {
+                nlohmann::json row = occ;
+                row["relationship"] = "delivered";
+                delivered_rows.push_back(std::move(row));
+            } else if (step_delivery_complete && acquisition_complete) {
+                nlohmann::json row = occ;
+                row["relationship"] = "omitted";
+                omitted_rows.push_back(std::move(row));
+            } else {
+                nlohmann::json row = occ;
+                row["relationship"] = "unestablished";
+                omitted_rows.push_back(std::move(row));
+            }
+        }
+        omitted["delivered_occurrences"] = delivered_rows;
+        omitted["observed_omitted_or_unestablished"] = omitted_rows;
+        omitted["observed_omitted_count"] = 0;
+        int observed_omitted = 0;
+        for (const auto& row : omitted_rows) {
+            if (row.value("relationship", "") == "omitted") ++observed_omitted;
+        }
+        omitted["observed_omitted_count"] = observed_omitted;
+        if (step_delivery_complete && acquisition_complete) {
+            omitted["state"] = kMeasured;
+            omitted["complete_total"] = true;
+            omitted["omitted_count"] = measuredInt(observed_omitted);
+        } else {
+            omitted["state"] = kUnmeasured;
+            omitted["complete_total"] = false;
+            omitted["omitted_count"] = observation(kUnmeasured);
+            omitted["reason"] = "omission_total_incomplete";
+        }
+        delivery_steps.push_back(std::move(delivered));
+        omission_steps.push_back(std::move(omitted));
+    }
+
+    if (!saw_llm) {
+        delivery = observation(kInapplicable);
+        delivery["reason"] = "no_llm_step_recorded";
+        omission = observation(kInapplicable);
+        omission["reason"] = "no_llm_step_recorded";
+    } else {
+        delivery["state"] = delivery_complete ? kMeasured : kUnmeasured;
+        delivery["complete_total"] = delivery_complete;
+        delivery["steps"] = delivery_steps;
+        if (!delivery_complete) {
+            delivery["reason"] = "delivery_incomplete";
+            delivery["incomplete_reasons"] = delivery_reasons;
+        }
+        omission["steps"] = omission_steps;
+        omission["complete_total"] = omission_complete && delivery_complete
+            && omission_steps.size() == 1;
+        if (omission["complete_total"] == true) {
+            omission["state"] = kMeasured;
+            omission["omitted_count"] =
+                measuredInt(omission_steps.front().value("observed_omitted_count", 0));
+        } else {
+            omission["state"] = kUnmeasured;
+            omission["omitted_count"] = observation(kUnmeasured);
+            omission["reason"] = omission_steps.size() > 1
+                ? "omission_totals_are_per_consumer_step"
+                : "omission_total_incomplete";
+        }
+    }
+
+    nlohmann::json tool_steps = nlohmann::json::array();
+    bool saw_tool = false;
+    for (const auto& step : steps) {
+        if (!step.is_object()) continue;
+        const int type = stepType(step);
+        const auto result = storedStepResult(step);
+        if (type != static_cast<int>(StepType::TOOL) && !result.contains("tool")) {
+            continue;
+        }
+        saw_tool = true;
+        nlohmann::json tool = nlohmann::json::object();
+        tool["step_id"] = stringField(step, "step_id");
+        tool["tool"] = toolNameFromStep(step, result);
+        tool["error"] = stringField(step, "error");
+        if (result.contains("status") && result["status"].is_string()) {
+            tool["status"] = measuredBool(result["status"].get<std::string>() == "success");
+            tool["status"]["recorded_status"] = result["status"];
+        } else {
+            tool["status"] = observation(kUnmeasured);
+        }
+        tool["result_stored"] = result.is_object() && !result.empty();
+        nlohmann::json depends = nlohmann::json::object();
+        collectDeclaredDependsOn(trajectory, tool["step_id"].get<std::string>(), depends);
+        tool["declared_depends_on"] = depends;
+        const bool computation =
+            result.contains("data") && result["data"].is_object()
+            && result["data"].value("kind", "") == "framework_computation";
+        tool["framework_computation"] = computation;
+        if (computation && result["data"].contains("verification_scope")
+            && result["data"]["verification_scope"].is_string()) {
+            tool["verification_scope"] = result["data"]["verification_scope"];
+        }
+        tool_steps.push_back(std::move(tool));
+    }
+
+    // Second pass: computation delivery against later LLM steps, preserving order.
+    nlohmann::json computation_records = nlohmann::json::array();
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        if (!steps[i].is_object()) continue;
+        const auto result = storedStepResult(steps[i]);
+        if (!(result.contains("data") && result["data"].is_object()
+              && result["data"].value("kind", "") == "framework_computation")) {
+            continue;
+        }
+        nlohmann::json record = nlohmann::json::object();
+        record["step_id"] = stringField(steps[i], "step_id");
+        record["tool"] = toolNameFromStep(steps[i], result);
+        if (result.contains("status") && result["status"].is_string()) {
+            record["status"] = result["status"];
+        }
+        if (result["data"].contains("verification_scope")) {
+            record["verification_scope"] = result["data"]["verification_scope"];
+        }
+        nlohmann::json later_delivery = nlohmann::json::array();
+        bool saw_later_llm = false;
+        for (std::size_t j = i + 1; j < steps.size(); ++j) {
+            if (!steps[j].is_object()) continue;
+            const auto later = storedStepResult(steps[j]);
+            const int later_type = stepType(steps[j]);
+            if (later_type != static_cast<int>(StepType::LLM)
+                && !later.contains("included_computations")
+                && !later.contains("computations_delivery")) {
+                continue;
+            }
+            saw_later_llm = true;
+            nlohmann::json item = {{"consumer_step_id", stringField(steps[j], "step_id")}};
+            if (!later.contains("included_computations")) {
+                item["state"] = kUnmeasured;
+                item["reason"] = "computation_delivery_absent";
+                item["explicit_omission"] = false;
+            } else if (!later["included_computations"].is_array()) {
+                item["state"] = kUnmeasured;
+                item["reason"] = "computation_delivery_malformed";
+                item["explicit_omission"] = false;
+            } else {
+                const nlohmann::json* match = nullptr;
+                for (const auto& entry : later["included_computations"]) {
+                    if (entry.is_object()
+                        && stringField(entry, "source_step_id")
+                            == record["step_id"].get<std::string>()) {
+                        match = &entry;
+                        break;
+                    }
+                }
+                if (!match) {
+                    item["state"] = kUnmeasured;
+                    item["reason"] = "computation_not_listed";
+                    item["explicit_omission"] = false;
+                } else {
+                    const std::string delivery_name = stringField(*match, "delivery");
+                    item["delivery"] = delivery_name;
+                    if (match->contains("content_sha256")) {
+                        item["content_sha256"] = (*match)["content_sha256"];
+                    }
+                    if (delivery_name == "omitted") {
+                        item["state"] = kMeasured;
+                        item["explicit_omission"] = true;
+                    } else if (delivery_name == "full") {
+                        item["state"] = kMeasured;
+                        item["explicit_omission"] = false;
+                    } else {
+                        item["state"] = kUnmeasured;
+                        item["reason"] = "computation_delivery_unrecognized";
+                        item["explicit_omission"] = false;
+                    }
+                }
+            }
+            later_delivery.push_back(std::move(item));
+        }
+        if (!saw_later_llm) {
+            record["later_delivery"] = observation(kInapplicable);
+            record["later_delivery"]["reason"] = "no_later_llm_step_recorded";
+        } else {
+            record["later_delivery"] = later_delivery;
+        }
+        computation_records.push_back(std::move(record));
+    }
+
+    if (!saw_tool && computation_records.empty()) {
+        operations = observation(kInapplicable);
+        operations["reason"] = "no_tool_step_recorded";
+    } else {
+        operations["state"] = kMeasured;
+        operations["tool_steps"] = tool_steps;
+        operations["computations"] = computation_records;
+    }
+
+    out["information_acquisition"] = acquisition;
+    out["information_delivery"] = delivery;
+    out["information_omission"] = omission;
+    out["operation_records"] = operations;
+    return out;
+}
+
 std::string planStatusName(int status) {
     switch (static_cast<PlanStatus>(status)) {
         case PlanStatus::ACTIVE:
@@ -841,6 +1490,13 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     out["goal_progress"] = projectGoalProgress(evaluation);
     out["information_requirements"] = projectInformationRequirements(capture);
     out["assessment_classification"] = projectAssessmentClassification(evaluation);
+    const nlohmann::json f52 = projectF52(attempt.has_trajectory, attempt.trajectory);
+    out["information_acquisition"] = f52["information_acquisition"];
+    out["information_delivery"] = f52["information_delivery"];
+    out["information_omission"] = f52["information_omission"];
+    out["operation_records"] = f52["operation_records"];
+    out["semantic_reliance"] = f52["semantic_reliance"];
+    out["actual_contribution"] = f52["actual_contribution"];
 
     nlohmann::json generation = nlohmann::json::object();
     if (attempt.generation_calls.empty()) {
@@ -1429,6 +2085,12 @@ nlohmann::json project(const Sources& sources) {
         life["goal_progress"] = terminal_attempt["goal_progress"];
         life["information_requirements"] = terminal_attempt["information_requirements"];
         life["assessment_classification"] = terminal_attempt["assessment_classification"];
+        life["information_acquisition"] = terminal_attempt["information_acquisition"];
+        life["information_delivery"] = terminal_attempt["information_delivery"];
+        life["information_omission"] = terminal_attempt["information_omission"];
+        life["operation_records"] = terminal_attempt["operation_records"];
+        life["semantic_reliance"] = terminal_attempt["semantic_reliance"];
+        life["actual_contribution"] = terminal_attempt["actual_contribution"];
         if (terminal_unknown) {
             const std::string reason = assembly_issues[root].count("conflicting_predecessor_links")
                 ? "conflicting_predecessor_links" : "successor_trajectory_missing";
@@ -1443,7 +2105,10 @@ nlohmann::json project(const Sources& sources) {
                 life[key]["reason"] = reason;
             }
             for (const char* key : {"verification_status", "verified_satisfaction", "goal_progress",
-                                    "information_requirements", "assessment_classification"}) {
+                                    "information_requirements", "assessment_classification",
+                                    "information_acquisition", "information_delivery",
+                                    "information_omission", "operation_records",
+                                    "semantic_reliance", "actual_contribution"}) {
                 life[key] = withheldF51(terminal_attempt[key], reason);
             }
         }
@@ -1677,7 +2342,9 @@ nlohmann::json project(const Sources& sources) {
                                 "summed_embedding_request_duration_is_not_wall_clock",
                                 "clean_jsonl_source_does_not_establish_telemetry_completeness",
                                 "assessment_continuation_classification_is_diagnostic_only",
-                                "unavailable_runtime_constraints_are_not_reconstructed"})},
+                                "unavailable_runtime_constraints_are_not_reconstructed",
+                                "delivery_is_not_semantic_reliance_or_contribution",
+                                "omission_totals_require_complete_acquisition_and_resolved_refs"})},
     };
 }
 

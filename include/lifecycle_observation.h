@@ -12,6 +12,13 @@
  * recorded polarity. Conflicting verification does not produce an authoritative
  * judgment. AssessmentContinuation classification is diagnostic only and does
  * not treat unavailable satisfaction as a blocked objective.
+ * Chunk delivery and omission use source_step_id, chunk_index, and
+ * content_sha256. Duplicate content does not collapse acquisition
+ * occurrences. Incomplete acquisition, count/content mismatches, and
+ * malformed or unresolved delivery references keep established observations
+ * without claiming complete omission totals. Explicit computation omission is
+ * distinct from absent delivery records. Delivery is not semantic reliance or
+ * actual contribution.
  * Unknown, unmeasured, and inapplicable states are preserved.
  * Complete lineage does not override metrics_partial or imply complete
  * computational measurements. Missing extraction records stay unmeasured
