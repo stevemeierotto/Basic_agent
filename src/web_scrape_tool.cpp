@@ -7,9 +7,45 @@
  */
 
 #include "../include/web_scrape_tool.h"
-#include <curl/curl.h>
+#include "../include/config.h"
+#include "../include/web_scrape_policy.h"
+
+#include <algorithm>
+#include <cstdlib>
 #include <regex>
-#include <iostream>
+
+namespace {
+
+nlohmann::json scrapeError(const std::string& message) {
+    return {
+        {"status", "error"},
+        {"data", nlohmann::json::object()},
+        {"error_message", message}
+    };
+}
+
+bool mockScrapeEnabled() {
+    const char* mock_env = std::getenv("THOTH_MOCK_SCRAPE");
+    return mock_env && std::string(mock_env) == "true";
+}
+
+int remainingMs(const std::chrono::steady_clock::time_point& start,
+                const Thoth::WebScrape::ClockFn& clock) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        clock() - start);
+    const int remaining = Thoth::WebScrape::kOperationDeadlineMs -
+                          static_cast<int>(elapsed.count());
+    return remaining;
+}
+
+bool isRedirectStatus(long status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 ||
+           status == 308;
+}
+
+}  // namespace
+
+WebScrapeTool::WebScrapeTool(Config* config) : config_(config) {}
 
 nlohmann::json WebScrapeTool::input_schema() const {
     return {
@@ -26,28 +62,15 @@ bool WebScrapeTool::requires_confirmation() const {
     return false;
 }
 
-size_t WebScrapeTool::WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-    ((std::string*)userp)->append((char*)contents, size * nmemb);
-    return size * nmemb;
-}
-
 std::string WebScrapeTool::cleanHtml(const std::string& html) const {
-    // 1. Remove script and style elements
     std::string text = std::regex_replace(html, std::regex(R"(<(script|style)[^>]*>[\s\S]*?</\1>)"), " ");
-    
-    // 2. Remove all other HTML tags
     text = std::regex_replace(text, std::regex(R"(<[^>]*>)"), " ");
-    
-    // 3. Decode some basic entities
     text = std::regex_replace(text, std::regex(R"(&nbsp;)"), " ");
     text = std::regex_replace(text, std::regex(R"(&amp;)"), "&");
     text = std::regex_replace(text, std::regex(R"(&lt;)"), "<");
     text = std::regex_replace(text, std::regex(R"(&gt;)"), ">");
-
-    // 4. Collapse multiple spaces and newlines
     text = std::regex_replace(text, std::regex(R"(\s+)"), " ");
-    
-    // 5. Trim
+
     const auto first = text.find_first_not_of(' ');
     if (std::string::npos == first) return "";
     const auto last = text.find_last_not_of(' ');
@@ -55,72 +78,113 @@ std::string WebScrapeTool::cleanHtml(const std::string& html) const {
 }
 
 nlohmann::json WebScrapeTool::execute(const nlohmann::json& input) const {
-    std::string url = input.at("url");
+    if (!config_ || !config_->allow_web || !config_->allow_network) {
+        return scrapeError(
+            "Web access is disabled. Set allow_web and allow_network to true in config.json to enable this operation.");
+    }
+    if (!input.contains("url") || !input["url"].is_string()) {
+        return scrapeError("Missing or invalid url.");
+    }
 
-    const char* mock_env = std::getenv("THOTH_MOCK_SCRAPE");
-    if (mock_env && std::string(mock_env) == "true") {
+    const auto clock = Thoth::WebScrape::activeClock();
+    const auto dns = Thoth::WebScrape::activeDns();
+    const auto http = Thoth::WebScrape::activeHttp();
+    const auto started = clock();
+
+    std::string current_url = input["url"].get<std::string>();
+    std::string original_url = current_url;
+    int redirects = 0;
+
+    while (true) {
+        const int remaining = remainingMs(started, clock);
+        if (remaining <= 0) {
+            return scrapeError("web_scrape deadline exceeded");
+        }
+
+        Thoth::WebScrape::ParsedUrl parsed;
+        std::string error;
+        if (!Thoth::WebScrape::parseHttpUrl(current_url, parsed, error)) {
+            return scrapeError(error);
+        }
+
+        const auto resolved = dns(parsed.host, parsed.port, remaining);
+        if (!resolved.ok) {
+            return scrapeError(resolved.error.empty() ? "DNS resolution failed" : resolved.error);
+        }
+        if (remainingMs(started, clock) <= 0) {
+            return scrapeError("web_scrape deadline exceeded");
+        }
+        if (!Thoth::WebScrape::addressesArePublic(resolved.addresses, error)) {
+            return scrapeError(error);
+        }
+
+        if (mockScrapeEnabled()) {
+            const std::string content =
+                "Thoth is an experimental AI agent architecture designed for experience-guided reasoning. It uses a parallel execution engine and a hybrid memory model.";
+            return {
+                {"status", "success"},
+                {"data", {
+                    {"url", original_url},
+                    {"content", content},
+                    {"length", content.length()}
+                }},
+                {"error_message", nullptr}
+            };
+        }
+
+        const int fetch_remaining = remainingMs(started, clock);
+        if (fetch_remaining <= 0) {
+            return scrapeError("web_scrape deadline exceeded");
+        }
+
+        Thoth::WebScrape::HttpRequest request;
+        request.url = current_url;
+        request.host = parsed.host;
+        request.port = parsed.port;
+        request.pinned_addresses = resolved.addresses;
+        request.timeout_ms = fetch_remaining;
+        request.connect_timeout_ms = std::min(Thoth::WebScrape::kConnectTimeoutMs, fetch_remaining);
+        request.disable_proxy = true;
+        request.max_body_bytes = Thoth::WebScrape::kMaxBodyBytes;
+
+        const auto response = http(request);
+        if (response.body_too_large) {
+            return scrapeError("Response body exceeds size limit");
+        }
+        if (response.timed_out || remainingMs(started, clock) <= 0) {
+            return scrapeError("web_scrape deadline exceeded");
+        }
+        if (!response.ok) {
+            return scrapeError(response.error.empty() ? "HTTP fetch failed" : response.error);
+        }
+
+        if (isRedirectStatus(response.status)) {
+            if (redirects >= Thoth::WebScrape::kMaxRedirects) {
+                return scrapeError("Too many redirects");
+            }
+            std::string next_url;
+            if (!Thoth::WebScrape::resolveRedirectUrl(
+                    current_url, response.location, next_url, error)) {
+                return scrapeError(error);
+            }
+            current_url = next_url;
+            ++redirects;
+            continue;
+        }
+
+        if (response.status != 200) {
+            return scrapeError("HTTP error: " + std::to_string(response.status));
+        }
+
+        const std::string cleaned = cleanHtml(response.body);
         return {
             {"status", "success"},
             {"data", {
-                {"url", url},
-                {"content", "Thoth is an experimental AI agent architecture designed for experience-guided reasoning. It uses a parallel execution engine and a hybrid memory model."},
-                {"length", 150}
+                {"url", original_url},
+                {"content", cleaned},
+                {"length", cleaned.length()}
             }},
             {"error_message", nullptr}
         };
     }
-
-    std::string readBuffer;
-    
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        return {
-            {"status", "error"},
-            {"data", nlohmann::json::object()},
-            {"error_message", "Failed to initialize CURL."}
-        };
-    }
-
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ThothAgent/1.0");
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L); // 10 second timeout
-
-    CURLcode res = curl_easy_perform(curl);
-    long http_code = 0;
-    if (res == CURLE_OK) {
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-    }
-
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
-        return {
-            {"status", "error"},
-            {"data", nlohmann::json::object()},
-            {"error_message", "CURL error: " + std::string(curl_easy_strerror(res))}
-        };
-    }
-
-    if (http_code != 200) {
-        return {
-            {"status", "error"},
-            {"data", nlohmann::json::object()},
-            {"error_message", "HTTP error: " + std::to_string(http_code)}
-        };
-    }
-
-    std::string cleaned = cleanHtml(readBuffer);
-
-    return {
-        {"status", "success"},
-        {"data", {
-            {"url", url},
-            {"content", cleaned},
-            {"length", cleaned.length()}
-        }},
-        {"error_message", nullptr}
-    };
 }

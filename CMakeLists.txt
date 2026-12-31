@@ -116,6 +116,7 @@ set(BASIC_AGENT_SOURCES
     src/code_modify_tool.cpp
     src/vector_store.cpp
     src/web_scrape_tool.cpp
+    src/web_scrape_policy.cpp
     src/chunker/chunker.cpp
     src/basic_agent_plugin.cpp
     src/engine_runtime.cpp

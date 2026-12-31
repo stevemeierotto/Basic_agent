@@ -39,6 +39,7 @@ void ToolRegistry::initialize(std::shared_ptr<Thoth::FactStore> factStore, class
 void ToolRegistry::setConfig(Config* cfg) {
     registerTool(std::make_unique<RunTestsTool>(cfg));
     registerTool(std::make_unique<CodeModifyTool>(cfg));
+    registerTool(std::make_unique<WebScrapeTool>(cfg));
 }
 
 void ToolRegistry::registerTool(std::unique_ptr<ITool> tool) {

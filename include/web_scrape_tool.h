@@ -10,6 +10,8 @@
 
 #include "itool.h"
 
+class Config;
+
 /**
  * @class WebScrapeTool
  * @brief Fetches and cleans text content from a provided URL.
@@ -18,8 +20,10 @@
  */
 class WebScrapeTool : public ITool {
 public:
+    explicit WebScrapeTool(Config* config = nullptr);
+
     std::string name() const override { return "web_scrape"; }
-    
+
     std::string description() const override {
         return "Fetches the content of a web page and returns the cleaned text.";
     }
@@ -28,17 +32,9 @@ public:
     bool requires_confirmation() const override;
     nlohmann::json execute(const nlohmann::json& input) const override;
 
-
 private:
-    /**
-     * @brief Simplistic HTML to text converter.
-     */
     std::string cleanHtml(const std::string& html) const;
-
-    /**
-     * @brief Curl write callback.
-     */
-    static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
+    Config* config_ = nullptr;
 };
 
 #endif // THOTH_WEB_SCRAPE_TOOL_H
