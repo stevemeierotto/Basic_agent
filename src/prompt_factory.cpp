@@ -900,7 +900,7 @@ std::string PromptFactory::getToolList() {
     std::ostringstream oss;
     oss << "[Available Tools]\n";
     oss << "If you need to call a tool, respond with: {\"tool_call\": {\"name\": \"tool_name\", \"input\": {...}}}\n";
-    oss << "IMPORTANT: Some tools REQUIRE confirmation. For these tools, you MUST include \"confirmed\": true in the tool call 'input' if you are sure you want to proceed. If you omit it, the tool will fail with a request for confirmation.\n\n";
+    oss << "Some tools require operator confirmation. Do not include a confirmed field as authorization. A confirmation-required tool does not run until the runtime records operator approval.\n\n";
     
     for (const auto* tool : tools) {
         oss << "Tool: " << tool->name() << "\n";

@@ -18,6 +18,15 @@ class Config;
 #include <unordered_map>
 #include <vector>
 
+/**
+ * Runtime grant for confirmation-required tools.
+ * Model/plan JSON `confirmed` is never a grant.
+ */
+enum class ToolExecutionGrant {
+    None = 0,
+    Operator = 1
+};
+
 namespace Thoth { class FactStore; }
 
 /**
@@ -46,8 +55,17 @@ public:
 
     /**
      * @brief Executes a tool by name with the given JSON input.
+     * Confirmation-required tools run only with ToolExecutionGrant::Operator.
+     * JSON `confirmed` is ignored.
      */
-    nlohmann::json executeTool(const std::string& name, const nlohmann::json& input) const;
+    nlohmann::json executeTool(const std::string& name,
+                               const nlohmann::json& input,
+                               ToolExecutionGrant grant = ToolExecutionGrant::None) const;
+
+    /**
+     * @brief True when the named tool exists and requires operator confirmation.
+     */
+    bool toolRequiresConfirmation(const std::string& name) const;
 
     /**
      * @brief Returns a list of all registered tools.

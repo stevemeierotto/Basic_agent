@@ -320,6 +320,18 @@ void BasicAgentPlugin::setSessionId(const std::string& sessionId) {
     if (indexManager) indexManager->setSessionId(sessionId);
 }
 
+std::string BasicAgentPlugin::approvePendingToolCall(const std::string& pending_id) {
+    return cmdProcessor.approvePendingToolCall(pending_id);
+}
+
+std::string BasicAgentPlugin::denyPendingToolCall(const std::string& pending_id) {
+    return cmdProcessor.denyPendingToolCall(pending_id);
+}
+
+void BasicAgentPlugin::cancelPendingToolAuthorization() {
+    cmdProcessor.cancelPendingToolAuthorization();
+}
+
 void BasicAgentPlugin::setActivePlanCommitObserverForTests(
     Thoth::SQLiteMemoryRepository::ActivePlanCommitObserver observer) {
     if (auto* repo = memory.getSQLiteRepo()) {

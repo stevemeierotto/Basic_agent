@@ -1418,10 +1418,6 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step,
                 toolArgs["allow_intra_batch_refs"] = true;
             }
         }
-        if (!toolArgs.contains("confirmed")) {
-            toolArgs["confirmed"] = true;
-        }
-
         auto tools = toolRegistry_->getAvailableTools();
         const ITool* targetTool = nullptr;
         for (auto t : tools) {

@@ -51,7 +51,9 @@ void ToolRegistry::registerTool(std::unique_ptr<ITool> tool) {
     tools_[toolName] = std::move(tool);
 }
 
-nlohmann::json ToolRegistry::executeTool(const std::string& name, const nlohmann::json& input) const {
+nlohmann::json ToolRegistry::executeTool(const std::string& name,
+                                        const nlohmann::json& input,
+                                        ToolExecutionGrant grant) const {
     if (Thoth::FixedEvidenceContainment::enabled()) {
         return {
             {"status", "error"},
@@ -70,17 +72,25 @@ nlohmann::json ToolRegistry::executeTool(const std::string& name, const nlohmann
     }
 
     const ITool* tool = it->second.get();
-    if (tool->requires_confirmation()) {
-        if (!input.contains("confirmed") || !input["confirmed"].get<bool>()) {
-            return {
-                {"status", "error"},
-                {"data", {{"requires_confirmation", true}}},
-                {"error_message", "Tool requires confirmation. Please re-run with 'confirmed': true."}
-            };
-        }
+    if (tool->requires_confirmation() && grant != ToolExecutionGrant::Operator) {
+        return {
+            {"status", "error"},
+            {"data", {{"requires_confirmation", true}}},
+            {"error_message", "Tool requires operator confirmation."},
+            {"tool", name}
+        };
     }
-    
+
     return tool->execute(input);
+}
+
+bool ToolRegistry::toolRequiresConfirmation(const std::string& name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tools_.find(name);
+    if (it == tools_.end()) {
+        return false;
+    }
+    return it->second->requires_confirmation();
 }
 
 std::vector<const ITool*> ToolRegistry::getAvailableTools() const {

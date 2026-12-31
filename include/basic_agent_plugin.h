@@ -47,6 +47,9 @@ public:
         const std::string& summary = "");
     void setRagFiles(const std::vector<std::string>& filePaths);
     void setSessionId(const std::string& sessionId);
+    std::string approvePendingToolCall(const std::string& pending_id);
+    std::string denyPendingToolCall(const std::string& pending_id);
+    void cancelPendingToolAuthorization();
 
     void checkResumablePlan();
 

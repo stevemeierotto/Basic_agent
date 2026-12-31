@@ -30,9 +30,11 @@
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <unordered_map>
 #include <vector>
 #include <json.hpp>
+#include "fixed_evidence_containment.h"
 
 namespace fs = std::filesystem;
 
@@ -618,6 +620,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
 
         syncPromptConfig();
         ensureInitialized();
+        cancelPendingToolAuthorization();
 
         // --- Sync Goal Context from Controller ---
         if (controller && controller->has_active_goal()) {
@@ -727,10 +730,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
             responseRecord.grounding_mode = "no_index";
             const auto postStartMs = nowMs();
             try {
-                memory.addMessage("user", input);
-                memory.addMessage("assistant", finalResponse);
-                memory.save();
-                memory.updateSummary(input, finalResponse);
+                persistChatTurn(input, finalResponse);
             } catch (...) {}
             phaseTiming.post_processing_latency_ms = elapsedMs(postStartMs);
             applyChatTurnTelemetry(responseRecord,
@@ -826,10 +826,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
             responseRecord.grounding_mode = "no_retrieval_hits";
             const auto postStartMs = nowMs();
             try {
-                memory.addMessage("user", input);
-                memory.addMessage("assistant", finalResponse);
-                memory.save();
-                memory.updateSummary(input, finalResponse);
+                persistChatTurn(input, finalResponse);
             } catch (...) {}
             phaseTiming.post_processing_latency_ms = elapsedMs(postStartMs);
             applyChatTurnTelemetry(responseRecord,
@@ -1040,10 +1037,7 @@ std::string CommandProcessor::processQuery(const std::string& input,
         responseRecord.grounding_mode = groundingMode;
         const auto postStartMs = nowMs();
         try {
-            memory.addMessage("user", input);
-            memory.addMessage("assistant", finalResponse);
-            memory.save();
-            memory.updateSummary(input, finalResponse);
+            persistChatTurn(input, finalResponse);
         } catch (...) {}
         phaseTiming.post_processing_latency_ms = elapsedMs(postStartMs);
         applyChatTurnTelemetry(responseRecord,
@@ -1088,9 +1082,10 @@ std::string CommandProcessor::processToolCall(const std::string& response, Decis
                 toolCall.contains("input") && toolCall["input"].is_object()) {
                 
                 std::string toolName = toolCall["name"].get<std::string>();
-                nlohmann::json toolInput = toolCall["input"];
+                nlohmann::json toolInput = stripConfirmedField(toolCall["input"]);
 
                 // Stage 2: evaluate is goal-plan-only — never via chat (even if hallucinated).
+                // Preserve the original chat denial before registry dispatch.
                 if (toolName == "evaluate") {
                     traceLogger.addStage(
                         trace,
@@ -1102,6 +1097,26 @@ std::string CommandProcessor::processToolCall(const std::string& response, Decis
                         {"status", "error"},
                         {"error_message",
                          "evaluate is not available for chat tool calls"},
+                        {"tool", toolName},
+                    }).dump();
+                }
+
+                // Containment denies all remaining registry tools, including
+                // confirmation-required tools. Do not dispatch past this gate.
+                if (Thoth::FixedEvidenceContainment::enabled()) {
+                    return ToolRegistry::instance().executeTool(toolName, toolInput).dump();
+                }
+
+                if (!config || !config->enable_tools) {
+                    traceLogger.addStage(
+                        trace,
+                        "tool_execution",
+                        false,
+                        "Tool BLOCKED: enable_tools is false",
+                        {{"tool", toolName}});
+                    return nlohmann::json({
+                        {"status", "error"},
+                        {"error_message", "Chat tools are disabled"},
                         {"tool", toolName},
                     }).dump();
                 }
@@ -1138,6 +1153,27 @@ std::string CommandProcessor::processToolCall(const std::string& response, Decis
                     }).dump();
                 }
 
+                if (ToolRegistry::instance().toolRequiresConfirmation(toolName)) {
+                    PendingToolAuthorization pending;
+                    pending.pending_id = makePendingId();
+                    pending.session_id = session_id;
+                    pending.tool_name = toolName;
+                    pending.tool_input = toolInput;
+                    {
+                        std::lock_guard<std::mutex> lock(pending_tool_mutex_);
+                        pending.user_query = pending_user_query_;
+                        pending.persist_assistant = !pending_user_query_.empty();
+                        pending_tool_ = pending;
+                    }
+                    traceLogger.addStage(
+                        trace,
+                        "tool_execution",
+                        false,
+                        "Tool pending operator confirmation: " + toolName,
+                        {{"tool", toolName}, {"pending_id", pending.pending_id}});
+                    return pendingConfirmationPayload(pending).dump();
+                }
+
                 const auto toolStartMs = nowMs();
                 nlohmann::json toolResult = ToolRegistry::instance().executeTool(toolName, toolInput);
                 const auto toolLatencyMs = elapsedMs(toolStartMs);
@@ -1158,6 +1194,179 @@ std::string CommandProcessor::processToolCall(const std::string& response, Decis
     } catch (...) {
     }
     return response;
+}
+
+void CommandProcessor::set_session_id(const std::string& id) {
+    if (id != session_id) {
+        cancelPendingToolAuthorization();
+    }
+    session_id = id;
+}
+
+void CommandProcessor::cancelPendingToolAuthorization() {
+    std::lock_guard<std::mutex> lock(pending_tool_mutex_);
+    clearPendingToolAuthorizationLocked();
+}
+
+bool CommandProcessor::hasPendingToolAuthorization() const {
+    std::lock_guard<std::mutex> lock(pending_tool_mutex_);
+    return pending_tool_.has_value();
+}
+
+void CommandProcessor::clearPendingToolAuthorizationLocked() {
+    pending_tool_.reset();
+}
+
+std::string CommandProcessor::approvePendingToolCall(const std::string& pending_id) {
+    PendingToolAuthorization pending;
+    {
+        std::lock_guard<std::mutex> lock(pending_tool_mutex_);
+        if (!pending_tool_ || pending_tool_->pending_id != pending_id) {
+            return nlohmann::json({
+                {"status", "error"},
+                {"error_message", "No matching pending tool confirmation"},
+            }).dump();
+        }
+        if (pending_tool_->session_id != session_id) {
+            clearPendingToolAuthorizationLocked();
+            return nlohmann::json({
+                {"status", "error"},
+                {"error_message", "Pending tool confirmation invalidated"},
+            }).dump();
+        }
+        pending = *pending_tool_;
+        clearPendingToolAuthorizationLocked();
+    }
+
+    if (Thoth::FixedEvidenceContainment::enabled()) {
+        const auto denied = ToolRegistry::instance().executeTool(pending.tool_name, pending.tool_input);
+        if (pending.persist_assistant) {
+            try {
+                memory.addMessage("assistant", denied.dump());
+                memory.save();
+                memory.updateSummary(pending.user_query, denied.dump());
+            } catch (...) {}
+        }
+        return denied.dump();
+    }
+
+    if (!config || !config->enable_tools) {
+        const auto denied = nlohmann::json({
+            {"status", "error"},
+            {"error_message", "Chat tools are disabled"},
+            {"tool", pending.tool_name},
+        });
+        if (pending.persist_assistant) {
+            try {
+                memory.addMessage("assistant", denied.dump());
+                memory.save();
+                memory.updateSummary(pending.user_query, denied.dump());
+            } catch (...) {}
+        }
+        return denied.dump();
+    }
+
+    const auto toolResult = ToolRegistry::instance().executeTool(
+        pending.tool_name, pending.tool_input, ToolExecutionGrant::Operator);
+    if (pending.persist_assistant) {
+        try {
+            memory.addMessage("assistant", toolResult.dump());
+            memory.save();
+            memory.updateSummary(pending.user_query, toolResult.dump());
+        } catch (...) {}
+    }
+    return toolResult.dump();
+}
+
+std::string CommandProcessor::denyPendingToolCall(const std::string& pending_id) {
+    PendingToolAuthorization pending;
+    {
+        std::lock_guard<std::mutex> lock(pending_tool_mutex_);
+        if (!pending_tool_ || pending_tool_->pending_id != pending_id) {
+            return nlohmann::json({
+                {"status", "error"},
+                {"error_message", "No matching pending tool confirmation"},
+            }).dump();
+        }
+        pending = *pending_tool_;
+        clearPendingToolAuthorizationLocked();
+    }
+    const auto denied = nlohmann::json({
+        {"status", "error"},
+        {"error_message", "Tool confirmation denied by operator"},
+        {"tool", pending.tool_name},
+    });
+    if (pending.persist_assistant) {
+        try {
+            memory.addMessage("assistant", denied.dump());
+            memory.save();
+            memory.updateSummary(pending.user_query, denied.dump());
+        } catch (...) {}
+    }
+    return denied.dump();
+}
+
+void CommandProcessor::persistChatTurn(const std::string& user_query,
+                                       const std::string& assistant_response) {
+    pending_user_query_ = user_query;
+    memory.addMessage("user", user_query);
+    if (isPendingConfirmationResponse(assistant_response)) {
+        {
+            std::lock_guard<std::mutex> lock(pending_tool_mutex_);
+            if (pending_tool_) {
+                pending_tool_->user_query = user_query;
+                pending_tool_->persist_assistant = true;
+            }
+        }
+        memory.save();
+        return;
+    }
+    memory.addMessage("assistant", assistant_response);
+    memory.save();
+    memory.updateSummary(user_query, assistant_response);
+}
+
+bool CommandProcessor::isPendingConfirmationResponse(const std::string& response) {
+    try {
+        const auto body = nlohmann::json::parse(response);
+        return body.value("status", "") == "error"
+            && body.contains("data")
+            && body["data"].is_object()
+            && body["data"].value("requires_confirmation", false)
+            && body["data"].contains("pending_id")
+            && body["data"]["pending_id"].is_string()
+            && !body["data"]["pending_id"].get<std::string>().empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+nlohmann::json CommandProcessor::stripConfirmedField(nlohmann::json input) {
+    if (input.is_object()) {
+        input.erase("confirmed");
+    }
+    return input;
+}
+
+std::string CommandProcessor::makePendingId() const {
+    std::random_device rd;
+    std::uniform_int_distribution<std::uint32_t> dist;
+    std::ostringstream out;
+    out << "pending-" << std::hex << dist(rd) << dist(rd);
+    return out.str();
+}
+
+nlohmann::json CommandProcessor::pendingConfirmationPayload(
+    const PendingToolAuthorization& pending) const {
+    return {
+        {"status", "error"},
+        {"data",
+         {{"requires_confirmation", true},
+          {"pending_id", pending.pending_id},
+          {"tool", pending.tool_name}}},
+        {"error_message", "Tool requires operator confirmation."},
+        {"tool", pending.tool_name},
+    };
 }
 
 std::string CommandProcessor::trim(const std::string& s) {

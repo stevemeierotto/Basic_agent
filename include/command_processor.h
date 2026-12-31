@@ -30,9 +30,8 @@
 #include "inference_types.h"
 
 #include <optional>
-
+#include <mutex>
 #include <cstdint>
-#include <optional>
 
 class CommandProcessor {
 public:
@@ -56,10 +55,19 @@ public:
     void ensureInitialized();
     void setInitialized(bool value) { initialized = value; }
     void setController(std::shared_ptr<Thoth::ExecutiveController> ctrl) { controller = ctrl; }
-    void set_session_id(const std::string& id) { session_id = id; }
+    void set_session_id(const std::string& id);
     void syncPromptConfig();
 
     std::string processToolCall(const std::string& response, DecisionTrace& trace);
+
+    /**
+     * In-process operator approval for the exact pending chat tool operation.
+     * Single-use. Not an HTTP or model-controlled path.
+     */
+    std::string approvePendingToolCall(const std::string& pending_id);
+    std::string denyPendingToolCall(const std::string& pending_id);
+    void cancelPendingToolAuthorization();
+    bool hasPendingToolAuthorization() const;
 
     /** Plan N N6 — test probe: processToolCall invocations since last reset. */
     static void resetProcessToolCallProbeForTest();
@@ -81,6 +89,17 @@ private:
     Memory& memory;
     RAGPipeline& rag;
     LLMInterface& llm;
+    mutable std::mutex pending_tool_mutex_;
+    struct PendingToolAuthorization {
+        std::string pending_id;
+        std::string session_id;
+        std::string tool_name;
+        nlohmann::json tool_input;
+        std::string user_query;
+        bool persist_assistant = false;
+    };
+    std::optional<PendingToolAuthorization> pending_tool_;
+    std::string pending_user_query_;
     std::shared_ptr<Thoth::ExecutiveController> controller;
     PromptFactory promptFactory;   
     IndexManager * indexManager;
@@ -132,6 +151,13 @@ private:
         const std::optional<Thoth::InferenceChatRequest>& chat_request = std::nullopt);
     static void applyGenerationDiagnostics(Thoth::ChatRagResponseRecord& record,
                                            const Thoth::ChatGeneration::ChatGenerationResult& gen);
+    void persistChatTurn(const std::string& user_query, const std::string& assistant_response);
+    static bool isPendingConfirmationResponse(const std::string& response);
+    static nlohmann::json stripConfirmedField(nlohmann::json input);
+    std::string makePendingId() const;
+    nlohmann::json pendingConfirmationPayload(const PendingToolAuthorization& pending) const;
+    void clearPendingToolAuthorizationLocked();
+
     static void applyChatTurnTelemetry(Thoth::ChatRagResponseRecord& record,
                                        const std::string& user_query,
                                        const ConversationalTurnResult& turn,
