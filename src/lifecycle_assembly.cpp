@@ -292,6 +292,25 @@ Inspection inspectLifecycleRecords(const std::string& id,
         }
     }
 
+    std::vector<Json> plan_snapshots;
+    std::vector<Json> checkpoint_snapshots;
+    if (records.available) {
+        for (const auto& row : records.plans) {
+            if (row.plan_id.empty()) continue;
+            Json plan = parseJson(row.plan_json);
+            if (!plan.is_object()) continue;
+            if (stringField(plan, "plan_id").empty()) plan["plan_id"] = row.plan_id;
+            plan_snapshots.push_back(std::move(plan));
+        }
+        for (const auto& row : records.active_plans) {
+            if (row.plan_id.empty()) continue;
+            Json checkpoint = parseJson(row.steps_json);
+            if (!checkpoint.is_object()) continue;
+            if (stringField(checkpoint, "plan_id").empty()) checkpoint["plan_id"] = row.plan_id;
+            checkpoint_snapshots.push_back(std::move(checkpoint));
+        }
+    }
+
     Obs::Sources sources = Obs::loadSourcesReadOnly(
         readableLogPath(paths.cognitive_metrics), readableLogPath(paths.generation_calls),
         /*retrieval_diagnostics_jsonl=*/"", trajectories,
@@ -301,6 +320,8 @@ Inspection inspectLifecycleRecords(const std::string& id,
     markUnreadable(paths.embedding_calls, sources.embedding_calls_load);
     sources.trajectories_load = load;
     sources.assembly_fields = true;
+    sources.plan_snapshots = std::move(plan_snapshots);
+    sources.checkpoint_snapshots = std::move(checkpoint_snapshots);
     for (auto& [plan_id, found] : links) {
         sources.unrecorded_successors.push_back({plan_id, std::move(found)});
     }

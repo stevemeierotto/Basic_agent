@@ -1189,6 +1189,41 @@ nlohmann::json projectF52(bool has_trajectory, const nlohmann::json& trajectory)
     return out;
 }
 
+nlohmann::json layerEnvelope(const char* state) {
+    nlohmann::json out = observation(state);
+    out["records"] = nlohmann::json::array();
+    return out;
+}
+
+std::vector<std::string> planStepIds(const nlohmann::json& plan) {
+    std::vector<std::string> ids;
+    if (!plan.is_object() || !plan.contains("steps") || !plan["steps"].is_array()) {
+        return ids;
+    }
+    for (const auto& step : plan["steps"]) {
+        const std::string id = stringField(step, "step_id");
+        if (!id.empty()) ids.push_back(id);
+    }
+    return ids;
+}
+
+bool stepListsDiffer(const std::vector<std::string>& left, const std::vector<std::string>& right) {
+    return left != right;
+}
+
+bool retrievalStepSucceeded(const nlohmann::json& result) {
+    const std::string status = stringField(result, "status");
+    if (status == "success") return true;
+    if (status == "error" || status == "failed") return false;
+    return false;
+}
+
+bool retrievalStepFailed(const nlohmann::json& result, const nlohmann::json& step) {
+    const std::string status = stringField(result, "status");
+    if (status == "error" || status == "failed") return true;
+    return !stringField(step, "error").empty();
+}
+
 std::string planStatusName(int status) {
     switch (static_cast<PlanStatus>(status)) {
         case PlanStatus::ACTIVE:
@@ -1220,7 +1255,440 @@ struct AttemptBuild {
     std::string linked_predecessor_trajectory_id;
     std::vector<PredecessorLink> links;
     std::vector<std::string> conflicting_predecessors;
+    nlohmann::json plan_snapshot = nlohmann::json::object();
+    bool has_plan_snapshot = false;
+    nlohmann::json checkpoint_snapshot = nlohmann::json::object();
+    bool has_checkpoint_snapshot = false;
 };
+
+const nlohmann::json* latestPlanSnapshot(const AttemptBuild& attempt) {
+    if (attempt.has_checkpoint_snapshot) return &attempt.checkpoint_snapshot;
+    if (attempt.has_plan_snapshot) return &attempt.plan_snapshot;
+    return nullptr;
+}
+
+nlohmann::json projectF53(const AttemptBuild& attempt) {
+    nlohmann::json out = nlohmann::json::object();
+    out["verified_problem_resolution"] =
+        unmeasuredContribution("correction_does_not_establish_verified_resolution");
+    out["correction_causality"] = unmeasuredContribution("later_outcome_is_not_causal");
+    out["correction_effectiveness"] =
+        unmeasuredContribution("mechanical_completion_is_not_effectiveness");
+
+    nlohmann::json assessment = layerEnvelope(kUnmeasured);
+    nlohmann::json initiation = layerEnvelope(kUnmeasured);
+    nlohmann::json completion = layerEnvelope(kUnmeasured);
+    nlohmann::json change = layerEnvelope(kUnmeasured);
+    nlohmann::json outcome_changes = layerEnvelope(kUnmeasured);
+    nlohmann::json subsequent = layerEnvelope(kUnmeasured);
+    outcome_changes["reason"] = "no_comparable_before_after_on_attempt";
+    outcome_changes["comparable"] = false;
+
+    if (!attempt.has_trajectory || !attempt.trajectory.contains("steps")
+        || !attempt.trajectory["steps"].is_array()) {
+        assessment["reason"] = "trajectory_steps_absent";
+        initiation["reason"] = "trajectory_steps_absent";
+        completion["reason"] = "trajectory_steps_absent";
+        change["reason"] = "trajectory_steps_absent";
+        subsequent["reason"] = "trajectory_steps_absent";
+        out["correction_assessment"] = assessment;
+        out["correction_initiation"] = initiation;
+        out["correction_action_completion"] = completion;
+        out["substantive_change"] = change;
+        out["outcome_changes"] = outcome_changes;
+        out["subsequent_outcomes"] = subsequent;
+        return out;
+    }
+
+    const auto& steps = attempt.trajectory["steps"];
+    const nlohmann::json* capture = objectField(attempt.trajectory, "capture");
+    bool saw_assessment = false;
+    bool saw_initiation = false;
+    bool saw_completion = false;
+    bool saw_change_evidence = false;
+    bool change_complete = true;
+    bool saw_mechanism = false;
+
+    if (attempt.trajectory.contains("revisions")) {
+        out["revisions_array_usable"] = false;
+        if (attempt.trajectory["revisions"].is_array()
+            && !attempt.trajectory["revisions"].empty()) {
+            out["revisions_array_usable"] = true;
+        }
+    } else {
+        out["revisions_array_usable"] = false;
+    }
+
+    nlohmann::json revision_calls = nlohmann::json::array();
+    nlohmann::json gap_calls = nlohmann::json::array();
+    nlohmann::json self_correct_calls = nlohmann::json::array();
+    bool successor_plan_call = false;
+    for (const auto& call : attempt.generation_calls) {
+        const std::string type = stringField(call, "call_type");
+        if (type == "revision" || type == "revision_retry") {
+            revision_calls.push_back(call);
+        } else if (type == "information_gap_assess") {
+            gap_calls.push_back(call);
+        } else if (type == "self_correct") {
+            self_correct_calls.push_back(call);
+        } else if (type == "plan" && call.contains("reflection") && call["reflection"].is_boolean()
+                   && call["reflection"].get<bool>()) {
+            successor_plan_call = true;
+        }
+    }
+
+    for (const auto& call : revision_calls) {
+        saw_mechanism = true;
+        saw_initiation = true;
+        nlohmann::json rec = {
+            {"kind", "plan_revision"},
+            {"generation_id", stringField(call, "generation_id")},
+            {"call_type", stringField(call, "call_type")},
+        };
+        const std::string disposition = stringField(call, "attempt_disposition");
+        if (!disposition.empty()) rec["attempt_disposition"] = disposition;
+        if (call.contains("kept_existing_plan") && call["kept_existing_plan"].is_boolean()) {
+            rec["kept_existing_plan"] = call["kept_existing_plan"];
+        }
+        initiation["records"].push_back(rec);
+        if (disposition == "accepted" || disposition == "kept_existing"
+            || (call.contains("kept_existing_plan") && call["kept_existing_plan"].is_boolean()
+                && call["kept_existing_plan"].get<bool>())) {
+            saw_completion = true;
+            nlohmann::json done = rec;
+            done["action_completed"] = true;
+            done["substantive_change_established"] = false;
+            completion["records"].push_back(std::move(done));
+        }
+    }
+
+    if (attempt.has_metrics && attempt.metrics.contains("revisions_count")
+        && attempt.metrics["revisions_count"].is_number_integer()
+        && attempt.metrics["revisions_count"].get<int>() > 0) {
+        saw_mechanism = true;
+        saw_initiation = true;
+        initiation["records"].push_back(
+            {{"kind", "plan_revision"},
+             {"source", "cognitive_metrics.revisions_count"},
+             {"revisions_count", attempt.metrics["revisions_count"]}});
+    }
+
+    const nlohmann::json* initial_plan = objectField(attempt.trajectory, "plan_initial");
+    const std::vector<std::string> initial_ids =
+        initial_plan ? planStepIds(*initial_plan) : std::vector<std::string>{};
+    const nlohmann::json* snapshot = latestPlanSnapshot(attempt);
+    const std::vector<std::string> snapshot_ids =
+        snapshot ? planStepIds(*snapshot) : std::vector<std::string>{};
+    std::vector<std::string> executed_ids;
+    for (const auto& step : steps) {
+        const std::string id = stringField(step, "step_id");
+        if (!id.empty()) executed_ids.push_back(id);
+    }
+
+    bool extra_executed = false;
+    if (!initial_ids.empty()) {
+        std::unordered_set<std::string> initial_set(initial_ids.begin(), initial_ids.end());
+        for (const auto& id : executed_ids) {
+            if (!initial_set.count(id)) extra_executed = true;
+        }
+    }
+
+    if (!revision_calls.empty() || extra_executed
+        || (attempt.has_metrics && attempt.metrics.contains("revisions_count"))) {
+        if (snapshot && initial_plan && !initial_ids.empty() && !snapshot_ids.empty()) {
+            saw_change_evidence = true;
+            const bool changed = stepListsDiffer(initial_ids, snapshot_ids);
+            nlohmann::json rec = {
+                {"kind", "plan_revision"},
+                {"source", "plan_initial_vs_plan_snapshot"},
+                {"changed", changed},
+            };
+            if (!changed) rec["reason"] = "accepted_revision_is_not_substantive_change";
+            change["records"].push_back(std::move(rec));
+        } else if (extra_executed) {
+            saw_change_evidence = true;
+            change["records"].push_back(
+                {{"kind", "plan_revision"},
+                 {"source", "executed_step_ids_absent_from_plan_initial"},
+                 {"changed", true}});
+        } else if (!revision_calls.empty()) {
+            change_complete = false;
+            change["records"].push_back(
+                {{"kind", "plan_revision"},
+                 {"changed", nullptr},
+                 {"state", kUnmeasured},
+                 {"reason", "accepted_revision_is_not_substantive_change"}});
+        }
+    }
+
+    if (capture) {
+        if (const auto* gap = objectField(*capture, "information_gap_assessment")) {
+            saw_mechanism = true;
+            saw_assessment = true;
+            nlohmann::json rec = {{"kind", "information_gap_assessment"}};
+            if (gap->contains("attempts")) rec["attempts"] = (*gap)["attempts"];
+            if (gap->contains("considered_step_ids")) {
+                rec["considered_step_ids"] = (*gap)["considered_step_ids"];
+            }
+            if (gap->contains("records") && (*gap)["records"].is_array()) {
+                rec["record_count"] = static_cast<int>((*gap)["records"].size());
+                nlohmann::json accepted = nlohmann::json::array();
+                for (const auto& item : (*gap)["records"]) {
+                    if (!item.is_object()) continue;
+                    nlohmann::json row = {
+                        {"after_step_id", stringField(item, "after_step_id")},
+                        {"status", stringField(item, "status")},
+                        {"goal_accomplished", stringField(item, "goal_accomplished")},
+                        {"unresolved", stringField(item, "unresolved")},
+                    };
+                    if (item.contains("provenance") && item["provenance"].is_object()
+                        && stringField(item["provenance"], "kind")
+                            == "in_plan_information_gap_recovery") {
+                        row["provenance_kind"] = "in_plan_information_gap_recovery";
+                    }
+                    accepted.push_back(std::move(row));
+                }
+                rec["records"] = accepted;
+            }
+            if (gap->contains("recovery_added_new_content")
+                && (*gap)["recovery_added_new_content"].is_boolean()) {
+                rec["recovery_added_new_content"] = (*gap)["recovery_added_new_content"];
+            }
+            assessment["records"].push_back(std::move(rec));
+            if (gap->contains("recovery_added_new_content")
+                && (*gap)["recovery_added_new_content"].is_boolean()) {
+                saw_change_evidence = true;
+                change["records"].push_back(
+                    {{"kind", "information_gap_recovery"},
+                     {"source", "recovery_added_new_content"},
+                     {"changed", (*gap)["recovery_added_new_content"]}});
+            }
+        }
+        if (capture->contains("reflection_observed")
+            && (*capture)["reflection_observed"].is_object()) {
+            saw_mechanism = true;
+            saw_assessment = true;
+            saw_initiation = true;
+            const auto& observed = (*capture)["reflection_observed"];
+            assessment["records"].push_back(
+                {{"kind", "mechanical_reflection"},
+                 {"triggered", observed.value("triggered", false)},
+                 {"trigger_score", observed.contains("trigger_score")
+                                       ? observed["trigger_score"]
+                                       : nlohmann::json(nullptr)},
+                 {"threshold", observed.contains("threshold") ? observed["threshold"]
+                                                              : nlohmann::json(nullptr)}});
+            initiation["records"].push_back(
+                {{"kind", "mechanical_reflection"},
+                 {"triggered", observed.value("triggered", false)},
+                 {"cycle", observed.contains("cycle") ? observed["cycle"] : nlohmann::json(nullptr)}});
+        }
+    }
+
+    for (const auto& call : gap_calls) {
+        saw_mechanism = true;
+        saw_initiation = true;
+        initiation["records"].push_back(
+            {{"kind", "information_gap_assessment"},
+             {"generation_id", stringField(call, "generation_id")},
+             {"call_type", "information_gap_assess"}});
+    }
+
+    bool saw_recovery_step = false;
+    for (const auto& step : steps) {
+        if (!step.is_object()) continue;
+        const std::string step_id = stringField(step, "step_id");
+        const auto result = storedStepResult(step);
+        const int type = stepType(step);
+        const bool recovery_retrieval = step_id.rfind("igap-ret-", 0) == 0;
+        const bool recovery_llm = step_id.rfind("igap-llm-", 0) == 0;
+        if (recovery_retrieval || recovery_llm) {
+            saw_mechanism = true;
+            saw_recovery_step = true;
+            saw_completion = true;
+            nlohmann::json rec = {
+                {"kind", recovery_retrieval ? "information_gap_recovery_retrieval"
+                                            : "information_gap_recovery_llm"},
+                {"step_id", step_id},
+                {"step_recorded", true},
+            };
+            if (recovery_retrieval) {
+                if (retrievalStepSucceeded(result)) {
+                    rec["retrieval_success"] = measuredBool(true);
+                } else if (retrievalStepFailed(result, step)) {
+                    rec["retrieval_success"] = measuredBool(false);
+                } else {
+                    rec["retrieval_success"] = observation(kUnmeasured);
+                    rec["retrieval_success"]["reason"] =
+                        "recovery_step_presence_is_not_retrieval_success";
+                }
+            }
+            completion["records"].push_back(std::move(rec));
+        }
+
+        const std::string tool = toolNameFromStep(step, result);
+        if (type == static_cast<int>(StepType::TOOL) && tool == "self_correct") {
+            saw_mechanism = true;
+            saw_initiation = true;
+            initiation["records"].push_back(
+                {{"kind", "self_correct"}, {"step_id", step_id}});
+            nlohmann::json rec = {{"kind", "self_correct"}, {"step_id", step_id}};
+            const nlohmann::json* data = objectField(result, "data");
+            const nlohmann::json& body = data ? *data : result;
+            if (body.contains("valid") && body["valid"].is_boolean()) {
+                saw_assessment = true;
+                saw_completion = true;
+                rec["action_completed"] = true;
+                rec["valid"] = body["valid"];
+                rec["reason"] = stringField(body, "reason");
+                assessment["records"].push_back(
+                    {{"kind", "self_correct"},
+                     {"step_id", step_id},
+                     {"valid", body["valid"]},
+                     {"reason", stringField(body, "reason")}});
+                completion["records"].push_back(std::move(rec));
+            } else {
+                rec["action_completed"] = false;
+                rec["state"] = kUnmeasured;
+                rec["reason"] = "self_correct_result_absent";
+                completion["records"].push_back(std::move(rec));
+            }
+        }
+
+        if (!stringField(step, "error").empty()) {
+            subsequent["records"].push_back(
+                {{"kind", "failed_step"},
+                 {"step_id", step_id},
+                 {"error", stringField(step, "error")}});
+        }
+    }
+
+    if (saw_recovery_step && capture
+        && !(objectField(*capture, "information_gap_assessment")
+             && objectField(*capture, "information_gap_assessment")
+                    ->contains("recovery_added_new_content"))) {
+        change_complete = false;
+        change["records"].push_back(
+            {{"kind", "information_gap_recovery"},
+             {"changed", nullptr},
+             {"state", kUnmeasured},
+             {"reason", "recovery_step_presence_is_not_substantive_change"}});
+    }
+
+    for (const auto& call : self_correct_calls) {
+        saw_mechanism = true;
+        saw_initiation = true;
+        initiation["records"].push_back(
+            {{"kind", "self_correct"},
+             {"generation_id", stringField(call, "generation_id")},
+             {"call_type", "self_correct"}});
+    }
+
+    if (attempt.has_checkpoint_snapshot) {
+        const std::string reason = stringField(attempt.checkpoint_snapshot, "continuation_reason");
+        if (!reason.empty()) {
+            saw_mechanism = true;
+            saw_initiation = true;
+            initiation["records"].push_back(
+                {{"kind", "successor_continuation"},
+                 {"continuation_reason", reason},
+                 {"source", "checkpoint"}});
+            if (reason == "assessment_guided"
+                && attempt.checkpoint_snapshot.contains("continuation_brief")) {
+                saw_assessment = true;
+                assessment["records"].push_back(
+                    {{"kind", "assessment_guided_continuation"},
+                     {"source", "checkpoint.continuation_brief"},
+                     {"brief_present", true}});
+            }
+        }
+    }
+
+    const std::string predecessor = capture ? stringField(*capture, "predecessor_plan_id")
+                                            : attempt.linked_predecessor_plan_id;
+    if (!predecessor.empty() || attempt.unrecorded_successor) {
+        saw_mechanism = true;
+        saw_initiation = true;
+        nlohmann::json rec = {{"kind", "successor_continuation"},
+                              {"predecessor_plan_id", predecessor}};
+        const std::string goal = stringField(attempt.trajectory, "goal");
+        if (goal.find("(Reflection: previous attempt had low success score") != std::string::npos) {
+            rec["continuation_kind"] = "mechanical_reflection";
+        } else if (successor_plan_call) {
+            rec["continuation_kind"] = kUnknown;
+            rec["reason"] = "continuation_reason_not_durable_after_handoff";
+        } else {
+            rec["continuation_kind"] = kUnknown;
+        }
+        initiation["records"].push_back(rec);
+        if (attempt.has_trajectory) {
+            saw_completion = true;
+            nlohmann::json done = rec;
+            done["action_completed"] = true;
+            done["successor_plan_id"] = attempt.plan_id;
+            completion["records"].push_back(std::move(done));
+        }
+    }
+
+    if (attempt.has_trajectory && attempt.trajectory.contains("final_status")
+        && attempt.trajectory["final_status"].is_number_integer()) {
+        subsequent["records"].push_back(
+            {{"kind", "mechanical_completion"},
+             {"final_status", planStatusName(attempt.trajectory["final_status"].get<int>())},
+             {"success_score", attempt.trajectory.contains("success_score")
+                                   ? attempt.trajectory["success_score"]
+                                   : nlohmann::json(nullptr)}});
+    }
+    if (capture && capture->contains("evaluation") && (*capture)["evaluation"].is_object()) {
+        const auto* axis = objectField((*capture)["evaluation"], "goal_satisfaction");
+        if (axis) {
+            subsequent["records"].push_back(
+                {{"kind", "goal_satisfaction"},
+                 {"status", stringField(*axis, "status")},
+                 {"polarity", stringField(*axis, "polarity")}});
+        }
+    }
+
+    auto finish = [&](nlohmann::json& layer, bool saw, const char* absent_reason) {
+        if (saw) {
+            layer["state"] = kMeasured;
+        } else if (saw_mechanism) {
+            layer["state"] = kUnmeasured;
+            layer["reason"] = absent_reason;
+        } else {
+            layer["state"] = kInapplicable;
+            layer["reason"] = "no_correction_recorded";
+        }
+    };
+    finish(assessment, saw_assessment, "assessment_record_absent");
+    finish(initiation, saw_initiation, "correction_initiation_absent");
+    finish(completion, saw_completion, "correction_action_incomplete");
+    if (saw_change_evidence && change_complete) {
+        change["state"] = kMeasured;
+    } else if (saw_mechanism || !revision_calls.empty()) {
+        change["state"] = kUnmeasured;
+        if (!change.contains("reason")) {
+            change["reason"] = "substantive_change_unestablished";
+        }
+    } else {
+        change["state"] = kInapplicable;
+        change["reason"] = "no_correction_recorded";
+    }
+    if (!subsequent["records"].empty()) {
+        subsequent["state"] = kMeasured;
+    } else {
+        subsequent["state"] = kUnmeasured;
+        subsequent["reason"] = "subsequent_outcome_absent";
+    }
+
+    out["correction_assessment"] = assessment;
+    out["correction_initiation"] = initiation;
+    out["correction_action_completion"] = completion;
+    out["substantive_change"] = change;
+    out["outcome_changes"] = outcome_changes;
+    out["subsequent_outcomes"] = subsequent;
+    return out;
+}
 
 nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     nlohmann::json out = nlohmann::json::object();
@@ -1497,6 +1965,17 @@ nlohmann::json projectAttempt(const AttemptBuild& attempt) {
     out["operation_records"] = f52["operation_records"];
     out["semantic_reliance"] = f52["semantic_reliance"];
     out["actual_contribution"] = f52["actual_contribution"];
+    const nlohmann::json f53 = projectF53(attempt);
+    out["correction_assessment"] = f53["correction_assessment"];
+    out["correction_initiation"] = f53["correction_initiation"];
+    out["correction_action_completion"] = f53["correction_action_completion"];
+    out["substantive_change"] = f53["substantive_change"];
+    out["verified_problem_resolution"] = f53["verified_problem_resolution"];
+    out["outcome_changes"] = f53["outcome_changes"];
+    out["subsequent_outcomes"] = f53["subsequent_outcomes"];
+    out["correction_causality"] = f53["correction_causality"];
+    out["correction_effectiveness"] = f53["correction_effectiveness"];
+    out["revisions_array_usable"] = f53.value("revisions_array_usable", false);
 
     nlohmann::json generation = nlohmann::json::object();
     if (attempt.generation_calls.empty()) {
@@ -1914,6 +2393,26 @@ nlohmann::json project(const Sources& sources) {
         }
     }
 
+    // Snapshots join existing attempts only. An unlinked plan or checkpoint is not an attempt.
+    for (const auto& snapshot : sources.plan_snapshots) {
+        if (!snapshot.is_object()) continue;
+        const std::string plan_id = stringField(snapshot, "plan_id");
+        if (plan_id.empty() || !attempts.count(plan_id)) continue;
+        auto& attempt = attempts[plan_id];
+        if (attempt.has_plan_snapshot) continue;
+        attempt.has_plan_snapshot = true;
+        attempt.plan_snapshot = snapshot;
+    }
+    for (const auto& snapshot : sources.checkpoint_snapshots) {
+        if (!snapshot.is_object()) continue;
+        const std::string plan_id = stringField(snapshot, "plan_id");
+        if (plan_id.empty() || !attempts.count(plan_id)) continue;
+        auto& attempt = attempts[plan_id];
+        if (attempt.has_checkpoint_snapshot) continue;
+        attempt.has_checkpoint_snapshot = true;
+        attempt.checkpoint_snapshot = snapshot;
+    }
+
     nlohmann::json attempt_json = nlohmann::json::array();
     std::unordered_map<std::string, nlohmann::json> projected;
     std::unordered_map<std::string, std::string> predecessor_of;
@@ -2091,6 +2590,106 @@ nlohmann::json project(const Sources& sources) {
         life["operation_records"] = terminal_attempt["operation_records"];
         life["semantic_reliance"] = terminal_attempt["semantic_reliance"];
         life["actual_contribution"] = terminal_attempt["actual_contribution"];
+        nlohmann::json correction = nlohmann::json::object();
+        correction["aggregate_correction_counts"] = false;
+        correction["terminal_attempt_only"] = false;
+        nlohmann::json member_observations = nlohmann::json::array();
+        nlohmann::json pair_changes = nlohmann::json::array();
+        nlohmann::json subsequent_across = nlohmann::json::array();
+        const auto& correction_ids = assembly ? members : chain;
+        for (const auto& id : correction_ids) {
+            if (!projected.count(id)) continue;
+            const auto& att = projected[id];
+            member_observations.push_back({
+                {"plan_id", id},
+                {"correction_assessment", att["correction_assessment"]},
+                {"correction_initiation", att["correction_initiation"]},
+                {"correction_action_completion", att["correction_action_completion"]},
+                {"substantive_change", att["substantive_change"]},
+                {"verified_problem_resolution", att["verified_problem_resolution"]},
+                {"subsequent_outcomes", att["subsequent_outcomes"]},
+            });
+            for (const auto& row : att["subsequent_outcomes"]["records"]) {
+                nlohmann::json copy = row;
+                copy["plan_id"] = id;
+                subsequent_across.push_back(std::move(copy));
+            }
+        }
+        std::unordered_set<std::string> correction_id_set(correction_ids.begin(),
+                                                         correction_ids.end());
+        for (const auto& pred_id : correction_ids) {
+            if (!children_of.count(pred_id)) continue;
+            for (const auto& succ_id : children_of[pred_id]) {
+                if (!correction_id_set.count(succ_id) || !projected.count(pred_id)
+                    || !projected.count(succ_id)) {
+                    continue;
+                }
+                const auto& pred = projected[pred_id];
+                const auto& succ = projected[succ_id];
+                nlohmann::json rel = {
+                    {"predecessor_plan_id", pred_id},
+                    {"successor_plan_id", succ_id},
+                };
+                const auto& pred_exec = pred["execution_success"];
+                const auto& succ_exec = succ["execution_success"];
+                if (pred_exec.value("state", "") == kMeasured
+                    && succ_exec.value("state", "") == kMeasured
+                    && pred_exec.contains("value") && succ_exec.contains("value")) {
+                    nlohmann::json change = {
+                        {"axis", "execution_success"},
+                        {"predecessor_plan_id", pred_id},
+                        {"successor_plan_id", succ_id},
+                        {"before", pred_exec["value"]},
+                        {"after", succ_exec["value"]},
+                        {"changed", pred_exec["value"] != succ_exec["value"]},
+                    };
+                    pair_changes.push_back(std::move(change));
+                    rel["mechanical_comparable"] = true;
+                } else {
+                    rel["mechanical_comparable"] = false;
+                    rel["mechanical_reason"] = "no_comparable_before_after";
+                }
+                const auto& pred_sat = pred["objective_satisfaction"];
+                const auto& succ_sat = succ["objective_satisfaction"];
+                if (pred_sat.value("state", "") == kMeasured
+                    && succ_sat.value("state", "") == kMeasured
+                    && pred_sat.contains("polarity") && succ_sat.contains("polarity")) {
+                    nlohmann::json change = {
+                        {"axis", "goal_satisfaction"},
+                        {"predecessor_plan_id", pred_id},
+                        {"successor_plan_id", succ_id},
+                        {"before", pred_sat["polarity"]},
+                        {"after", succ_sat["polarity"]},
+                        {"changed", pred_sat["polarity"] != succ_sat["polarity"]},
+                    };
+                    pair_changes.push_back(std::move(change));
+                    rel["satisfaction_comparable"] = true;
+                } else {
+                    rel["satisfaction_comparable"] = false;
+                    rel["satisfaction_reason"] = "no_comparable_before_after";
+                }
+                correction["relationships"].push_back(std::move(rel));
+            }
+        }
+        if (!correction.contains("relationships")) {
+            correction["relationships"] = nlohmann::json::array();
+        }
+        correction["attempts"] = member_observations;
+        correction["outcome_changes"] = pair_changes;
+        correction["subsequent_outcomes"] = subsequent_across;
+        correction["verified_problem_resolution"] =
+            unmeasuredContribution("correction_does_not_establish_verified_resolution");
+        correction["correction_causality"] = unmeasuredContribution("later_outcome_is_not_causal");
+        correction["correction_effectiveness"] =
+            unmeasuredContribution("mechanical_completion_is_not_effectiveness");
+        if (issue.empty()) {
+            correction["state"] = kMeasured;
+        } else {
+            correction["state"] = kUnmeasured;
+            correction["reason"] = issue;
+            correction["predecessor_observations_preserved"] = true;
+        }
+        life["correction_relationships"] = correction;
         if (terminal_unknown) {
             const std::string reason = assembly_issues[root].count("conflicting_predecessor_links")
                 ? "conflicting_predecessor_links" : "successor_trajectory_missing";
@@ -2344,7 +2943,11 @@ nlohmann::json project(const Sources& sources) {
                                 "assessment_continuation_classification_is_diagnostic_only",
                                 "unavailable_runtime_constraints_are_not_reconstructed",
                                 "delivery_is_not_semantic_reliance_or_contribution",
-                                "omission_totals_require_complete_acquisition_and_resolved_refs"})},
+                                "omission_totals_require_complete_acquisition_and_resolved_refs",
+                                "accepted_revision_is_not_substantive_change",
+                                "recovery_step_presence_is_not_retrieval_success",
+                                "outcome_changes_require_comparable_before_and_after",
+                                "correction_relationships_are_not_aggregate_counts"})},
     };
 }
 

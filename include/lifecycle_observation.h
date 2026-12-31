@@ -19,6 +19,12 @@
  * without claiming complete omission totals. Explicit computation omission is
  * distinct from absent delivery records. Delivery is not semantic reliance or
  * actual contribution.
+ * Correction observations distinguish assessment, initiation, action
+ * completion, substantive change, and verified resolution. Accepted revision
+ * does not establish substantive plan change. Recovery-step presence does not
+ * establish successful retrieval. Outcome changes require comparable
+ * before-and-after observations. Predecessor and successor correction
+ * relationships are preserved without aggregate correction counts.
  * Unknown, unmeasured, and inapplicable states are preserved.
  * Complete lineage does not override metrics_partial or imply complete
  * computational measurements. Missing extraction records stay unmeasured
@@ -97,6 +103,9 @@ struct Sources {
     std::vector<UnrecordedSuccessor> unrecorded_successors;
     /** Adds record_origin, member_plan_ids, lineage_issues, and a stable cycle root. */
     bool assembly_fields = false;
+    /** Optional already-loaded plan and checkpoint snapshots for F.5.3 joins. */
+    std::vector<nlohmann::json> plan_snapshots;
+    std::vector<nlohmann::json> checkpoint_snapshots;
 };
 
 /**
