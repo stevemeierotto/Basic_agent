@@ -25,7 +25,12 @@
  * establish successful retrieval. Outcome changes require comparable
  * before-and-after observations. Predecessor and successor correction
  * relationships are preserved without aggregate correction counts.
- * Unknown, unmeasured, and inapplicable states are preserved.
+ * generated_reasoning records model-generated conclusions. It is not proof of
+ * meaningful or correct reasoning. Incomplete-output qualifications stay on
+ * the recorded conclusion. Intermediate-conclusion delivery classifications,
+ * source identity, and recorded character counts are checked for consistency.
+ * Conflicting records are preserved without authoritative delivery
+ * measurements. Unknown, unmeasured, and inapplicable states are preserved.
  * Complete lineage does not override metrics_partial or imply complete
  * computational measurements. Missing extraction records stay unmeasured
  * unless the records themselves show that extraction was disabled.
