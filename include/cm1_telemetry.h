@@ -8,6 +8,7 @@
 #ifndef THOTH_CM1_TELEMETRY_H
 #define THOTH_CM1_TELEMETRY_H
 
+#include "generation_call.h"
 #include "json.hpp"
 
 #include <cstdint>
@@ -506,6 +507,18 @@ struct Cm1DiscoveryCandidate {
  * file. Does not retrieve, call the model, write, or read THOTH_CM1_CORROBORATION.
  */
 std::vector<Cm1DiscoveryCandidate> selectCm1DiscoveryCandidates(MemoryRepository& repository);
+
+/**
+ * Classify a cm1_discovery generateCall. runtime_parsed is false when the
+ * writer skipped corroboration parse (yield). Empty plan_id is preserved.
+ * Does not store, retrieve, or change discovery ownership.
+ */
+void fillCm1DiscoveryGenerationFields(GenerationRecordFields& fields,
+                                      const GenerationOutcome& generated,
+                                      const Cm1EvidenceCompletion& completion,
+                                      const std::string& corroboration_reason,
+                                      bool runtime_parsed,
+                                      const std::string& evidence_id);
 
 } // namespace Thoth
 

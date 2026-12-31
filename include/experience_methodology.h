@@ -427,6 +427,78 @@ inline void recordMethodologyExtractHistory(nlohmann::json& capture,
         evidence_refs.is_array() ? evidence_refs : nlohmann::json::array(), at_ms);
 }
 
+struct MethodologyExtractParse {
+    bool parse_ok = false;
+    bool schema_ok = false;
+    nlohmann::json object = nlohmann::json::object();
+    nlohmann::json raw_list = nlohmann::json::array();
+};
+
+/** Same outermost-object parse and schema keys used by applyMethodologyExtractionResult. */
+inline MethodologyExtractParse parseMethodologyExtractionJson(const std::string& model_text) {
+    MethodologyExtractParse out;
+    std::string json_text = model_text;
+    const auto start = json_text.find('{');
+    const auto end = json_text.rfind('}');
+    if (start == std::string::npos || end == std::string::npos || end <= start) {
+        return out;
+    }
+    json_text = json_text.substr(start, end - start + 1);
+    try {
+        out.object = nlohmann::json::parse(json_text);
+    } catch (...) {
+        out.object = nlohmann::json::object();
+        return out;
+    }
+    if (!out.object.is_object()) {
+        out.object = nlohmann::json::object();
+        return out;
+    }
+    out.parse_ok = true;
+    if (out.object.contains("methodologies") && out.object["methodologies"].is_array()) {
+        out.raw_list = out.object["methodologies"];
+        out.schema_ok = true;
+    } else if (out.object.contains("methods") && out.object["methods"].is_array()) {
+        out.raw_list = out.object["methods"];
+        out.schema_ok = true;
+    }
+    return out;
+}
+
+/**
+ * Classify an experience_methodology generateCall using the same parse apply uses.
+ * When the provider failed, parse and validation stay unmeasured.
+ */
+inline void fillMethodologyGenerationFields(GenerationRecordFields& fields,
+                                            const GenerationOutcome& generated,
+                                            bool applied,
+                                            const std::string& evidence_id) {
+    fields.associated_generation_id = generated.generation_id;
+    fields.completion_sha256 = sha256Hex(generated.text);
+    if (!evidence_id.empty()) {
+        fields.step_ids.push_back(evidence_id);
+    }
+    if (!generated.ok) {
+        fields.failure_class = "provider";
+        return;
+    }
+    const MethodologyExtractParse parsed = parseMethodologyExtractionJson(generated.text);
+    fields.has_parse_ok = true;
+    fields.parse_ok = parsed.parse_ok;
+    fields.has_validation_ok = true;
+    fields.validation_ok = applied;
+    if (applied) {
+        fields.failure_class = "none";
+        fields.attempt_disposition = "accepted";
+        return;
+    }
+    if (generated.finish_reason == "length") {
+        fields.failure_class = "length";
+        return;
+    }
+    fields.failure_class = parsed.parse_ok ? "schema" : "parse";
+}
+
 inline bool applyMethodologyExtractionResult(nlohmann::json& capture,
                                              const nlohmann::json& trajectory_json,
                                              const std::string& trajectory_id,
@@ -437,30 +509,10 @@ inline bool applyMethodologyExtractionResult(nlohmann::json& capture,
     if (methodologyExtractionAlreadyAttempted(capture, trajectory_id))
         return false;
 
-    std::string json_text = model_text;
-    const auto start = json_text.find('{');
-    const auto end = json_text.rfind('}');
-    if (start == std::string::npos || end == std::string::npos || end <= start) {
+    const MethodologyExtractParse parsed_extract = parseMethodologyExtractionJson(model_text);
+    if (!parsed_extract.parse_ok || !parsed_extract.schema_ok)
         return false;
-    }
-    json_text = json_text.substr(start, end - start + 1);
-    nlohmann::json parsed;
-    try {
-        parsed = nlohmann::json::parse(json_text);
-    } catch (...) {
-        return false;
-    }
-    if (!parsed.is_object())
-        return false;
-
-    nlohmann::json raw_list = nlohmann::json::array();
-    if (parsed.contains("methodologies") && parsed["methodologies"].is_array()) {
-        raw_list = parsed["methodologies"];
-    } else if (parsed.contains("methods") && parsed["methods"].is_array()) {
-        raw_list = parsed["methods"];
-    } else {
-        return false;
-    }
+    const nlohmann::json raw_list = parsed_extract.raw_list;
 
     nlohmann::json traj_view =
         trajectory_json.is_object() ? trajectory_json : nlohmann::json::object();

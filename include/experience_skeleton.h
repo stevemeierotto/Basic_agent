@@ -614,6 +614,78 @@ inline void recordSkeletonExtractHistory(nlohmann::json& capture,
                                                 at_ms);
 }
 
+struct SkeletonExtractParse {
+    bool parse_ok = false;
+    bool schema_ok = false;
+    nlohmann::json object = nlohmann::json::object();
+    nlohmann::json raw_list = nlohmann::json::array();
+};
+
+/** Same outermost-object parse and schema keys used by applySkeletonExtractionResult. */
+inline SkeletonExtractParse parseSkeletonExtractionJson(const std::string& model_text) {
+    SkeletonExtractParse out;
+    std::string json_text = model_text;
+    const auto start = json_text.find('{');
+    const auto end = json_text.rfind('}');
+    if (start == std::string::npos || end == std::string::npos || end <= start) {
+        return out;
+    }
+    json_text = json_text.substr(start, end - start + 1);
+    try {
+        out.object = nlohmann::json::parse(json_text);
+    } catch (...) {
+        out.object = nlohmann::json::object();
+        return out;
+    }
+    if (!out.object.is_object()) {
+        out.object = nlohmann::json::object();
+        return out;
+    }
+    out.parse_ok = true;
+    if (out.object.contains("reasoning_skeletons") && out.object["reasoning_skeletons"].is_array()) {
+        out.raw_list = out.object["reasoning_skeletons"];
+        out.schema_ok = true;
+    } else if (out.object.contains("skeletons") && out.object["skeletons"].is_array()) {
+        out.raw_list = out.object["skeletons"];
+        out.schema_ok = true;
+    }
+    return out;
+}
+
+/**
+ * Classify an experience_skeleton generateCall using the same parse apply uses.
+ * When the provider failed, parse and validation stay unmeasured.
+ */
+inline void fillSkeletonGenerationFields(GenerationRecordFields& fields,
+                                         const GenerationOutcome& generated,
+                                         bool applied,
+                                         const std::string& evidence_id) {
+    fields.associated_generation_id = generated.generation_id;
+    fields.completion_sha256 = sha256Hex(generated.text);
+    if (!evidence_id.empty()) {
+        fields.step_ids.push_back(evidence_id);
+    }
+    if (!generated.ok) {
+        fields.failure_class = "provider";
+        return;
+    }
+    const SkeletonExtractParse parsed = parseSkeletonExtractionJson(generated.text);
+    fields.has_parse_ok = true;
+    fields.parse_ok = parsed.parse_ok;
+    fields.has_validation_ok = true;
+    fields.validation_ok = applied;
+    if (applied) {
+        fields.failure_class = "none";
+        fields.attempt_disposition = "accepted";
+        return;
+    }
+    if (generated.finish_reason == "length") {
+        fields.failure_class = "length";
+        return;
+    }
+    fields.failure_class = parsed.parse_ok ? "schema" : "parse";
+}
+
 /**
  * Apply skeleton extraction JSON. Independent of Stage 2 axis success.
  * Honest empty list → status provisional, skeletons [].
@@ -634,29 +706,9 @@ inline bool applySkeletonExtractionResult(
     if (at_ms <= 0) at_ms = ExperienceEvaluation::nowMs();
     if (skeletonExtractionAlreadyAttempted(capture, trajectory_id)) return false;
 
-    std::string json_text = model_text;
-    const auto start = json_text.find('{');
-    const auto end = json_text.rfind('}');
-    if (start == std::string::npos || end == std::string::npos || end <= start) {
-        return false;
-    }
-    json_text = json_text.substr(start, end - start + 1);
-    nlohmann::json parsed;
-    try {
-        parsed = nlohmann::json::parse(json_text);
-    } catch (...) {
-        return false;
-    }
-    if (!parsed.is_object()) return false;
-
-    nlohmann::json raw_list = nlohmann::json::array();
-    if (parsed.contains("reasoning_skeletons") && parsed["reasoning_skeletons"].is_array()) {
-        raw_list = parsed["reasoning_skeletons"];
-    } else if (parsed.contains("skeletons") && parsed["skeletons"].is_array()) {
-        raw_list = parsed["skeletons"];
-    } else {
-        return false; // schema miss — caller may record failed
-    }
+    const SkeletonExtractParse parsed_extract = parseSkeletonExtractionJson(model_text);
+    if (!parsed_extract.parse_ok || !parsed_extract.schema_ok) return false;
+    const nlohmann::json raw_list = parsed_extract.raw_list;
 
     // Work on a traj view that includes current capture for capture_field refs.
     nlohmann::json traj_view = trajectory_json.is_object() ? trajectory_json

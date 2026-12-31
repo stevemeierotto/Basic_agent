@@ -934,5 +934,46 @@ inline bool tipIdentityMatches(const TipIdentity& expected,
     return true;
 }
 
+/**
+ * Classify a checkpoint generateCall. When runtime_parsed is false, the caller
+ * discarded the result and parse/validation stay unmeasured. Does not change
+ * acceptance, persistence, or retry.
+ */
+inline void fillCheckpointGenerationFields(GenerationRecordFields& fields,
+                                           const GenerationOutcome& generated,
+                                           const std::string& evidence_id,
+                                           bool runtime_parsed,
+                                           const ParsedCheckpoint* parsed) {
+    fields.associated_generation_id = generated.generation_id;
+    fields.completion_sha256 = sha256Hex(generated.text);
+    if (!evidence_id.empty()) {
+        fields.step_ids.push_back(evidence_id);
+    }
+    if (!generated.ok) {
+        fields.failure_class = "provider";
+        return;
+    }
+    if (!runtime_parsed || parsed == nullptr) {
+        return;
+    }
+    fields.has_parse_ok = true;
+    fields.parse_ok = parsed->ok
+                      || (parsed->error != "empty_response"
+                          && parsed->error != "json_parse_failed"
+                          && parsed->error != "not_object");
+    fields.has_validation_ok = true;
+    fields.validation_ok = parsed->ok;
+    if (parsed->ok) {
+        fields.failure_class = "none";
+        fields.attempt_disposition = "accepted";
+        return;
+    }
+    if (generated.finish_reason == "length") {
+        fields.failure_class = "length";
+        return;
+    }
+    fields.failure_class = fields.parse_ok ? "schema" : "parse";
+}
+
 }  // namespace MidEpisodeAssessment
 }  // namespace Thoth

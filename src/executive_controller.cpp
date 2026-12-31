@@ -56,6 +56,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <csignal>
@@ -68,6 +69,17 @@ static int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+static void appendReturnedGenerationCall(const Thoth::GenerationOutcome& generated,
+                                         const Thoth::GenerationRecordFields& fields) {
+    if (generated.generation_id.empty()) {
+        return;
+    }
+    try {
+        Thoth::GenerationCallLog::append(generated, fields);
+    } catch (...) {
+    }
 }
 
 static bool payloadNamesTool(const nlohmann::json& payload) {
@@ -1443,11 +1455,14 @@ void ExecutiveController::run_idle_discovery() {
 
             const int timeout_seconds = Thoth::cm1DiscoveryTimeoutSeconds();
             Thoth::Cm1ClaimCorroborationResult result;
+            std::optional<Thoth::GenerationOutcome> discovery_generated;
+            Thoth::Cm1EvidenceCompletion discovery_completion;
             try {
                 result = Thoth::runCm1ClaimDiscovery(
                     *index, *repository, candidate.answer_id, candidate.claim_id,
                     candidate.answer_text,
-                    [this, llm](const std::string& prompt, int call_timeout_seconds) {
+                    [this, llm, &discovery_generated, &discovery_completion](
+                        const std::string& prompt, int call_timeout_seconds) {
                         Thoth::Cm1EvidenceCompletion completion;
                         if (void (*probe)() = Thoth::cm1DiscoveryBeforeCallForTests().load(
                                 std::memory_order_acquire)) {
@@ -1465,6 +1480,7 @@ void ExecutiveController::run_idle_discovery() {
                         const Thoth::GenerationOutcome generated = llm->generateCall(
                             prompt, Thoth::kCm1EvidenceNumPredict, {}, call, 0.0,
                             static_cast<long>(std::max(1, call_timeout_seconds)));
+                        discovery_generated = generated;
                         completion.called = true;
                         completion.ok = generated.ok;
                         if (generated.error == Thoth::kCm1DiscoveryYieldError) {
@@ -1479,10 +1495,29 @@ void ExecutiveController::run_idle_discovery() {
                         completion.text = generated.text;
                         completion.finish_reason = generated.finish_reason;
                         completion.generation_id = generated.generation_id;
+                        discovery_completion = completion;
                         return completion;
                     },
                     nowMs(), timeout_seconds);
             } catch (...) {
+                result.reason = "exception";
+            }
+            if (discovery_generated
+                && discovery_completion.called
+                && discovery_generated->error != Thoth::kCm1DiscoveryYieldError
+                && discovery_completion.error != Thoth::kCm1DiscoveryYieldError) {
+                Thoth::GenerationRecordFields fields;
+                const bool runtime_parsed = result.reason != "yielded";
+                Thoth::fillCm1DiscoveryGenerationFields(
+                    fields,
+                    *discovery_generated,
+                    discovery_completion,
+                    result.reason,
+                    runtime_parsed,
+                    candidate.claim_id);
+                appendReturnedGenerationCall(*discovery_generated, fields);
+            }
+            if (result.reason == "exception") {
                 const auto when = std::chrono::steady_clock::now() + cooldown;
                 retry_after[candidate.claim_id] = when;
                 if (when < next_retry) next_retry = when;
@@ -2797,12 +2832,10 @@ void ExecutiveController::maybe_run_mid_episode_reasoning_checkpoint(
     }
     lock.lock();
 
-    if (stop_requested_.load()) return;
-    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
-        || state_ == ControllerState::COMPLETED) {
-        return;
-    }
-
+    const bool discarded =
+        stop_requested_.load()
+        || state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
+        || state_ == ControllerState::COMPLETED;
     Thoth::MidEpisodeAssessment::TipIdentity actual;
     actual.plan_id = current_plan_.plan_id;
     actual.trajectory_id = current_trajectory_.trajectory_id.empty()
@@ -2812,23 +2845,40 @@ void ExecutiveController::maybe_run_mid_episode_reasoning_checkpoint(
     actual.tip_step_count = static_cast<int>(current_trajectory_.steps.size());
     actual.controller_state = static_cast<int>(state_);
     std::string stale_reason;
-    if (!Thoth::MidEpisodeAssessment::tipIdentityMatches(tip, actual, &stale_reason)) {
-        return;
-    }
-    const PlanStep* tip_step = findStepById_unlocked(completed_llm_step.step_id);
-    if (!tip_step || tip_step->status != StepStatus::SUCCESS) {
-        return;
-    }
-    if (Thoth::MidEpisodeAssessment::recordsContainEvidenceKey(current_trajectory_.capture,
-                                                               evidence_key)) {
+    const bool stale =
+        !discarded
+        && !Thoth::MidEpisodeAssessment::tipIdentityMatches(tip, actual, &stale_reason);
+    const PlanStep* tip_step = discarded || stale ? nullptr
+                                                 : findStepById_unlocked(completed_llm_step.step_id);
+    const bool tip_unusable = !discarded && !stale
+                              && (!tip_step || tip_step->status != StepStatus::SUCCESS);
+    const bool already_recorded =
+        !discarded && !stale && !tip_unusable
+        && Thoth::MidEpisodeAssessment::recordsContainEvidenceKey(current_trajectory_.capture,
+                                                                   evidence_key);
+    if (discarded || stale || tip_unusable || already_recorded) {
+        Thoth::GenerationRecordFields fields;
+        Thoth::MidEpisodeAssessment::fillCheckpointGenerationFields(
+            fields, generated, evidence_key, false, nullptr);
+        appendReturnedGenerationCall(generated, fields);
         return;
     }
 
     if (!generated.ok) {
+        Thoth::GenerationRecordFields fields;
+        Thoth::MidEpisodeAssessment::fillCheckpointGenerationFields(
+            fields, generated, evidence_key, false, nullptr);
+        appendReturnedGenerationCall(generated, fields);
         (void)persist_current_plan_unlocked();
         return;
     }
     const auto parsed = Thoth::MidEpisodeAssessment::parseModelResponse(generated.text);
+    {
+        Thoth::GenerationRecordFields fields;
+        Thoth::MidEpisodeAssessment::fillCheckpointGenerationFields(
+            fields, generated, evidence_key, true, &parsed);
+        appendReturnedGenerationCall(generated, fields);
+    }
     if (!parsed.ok) {
         (void)persist_current_plan_unlocked();
         return;
@@ -3104,13 +3154,10 @@ bool ExecutiveController::maybe_run_information_gap_recovery(std::unique_lock<st
     }
     lock.lock();
 
-    if (stop_requested_.load())
-        return false;
-    if (state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED ||
-        state_ == ControllerState::COMPLETED) {
-        return false;
-    }
-
+    const bool discarded =
+        stop_requested_.load()
+        || state_ == ControllerState::ABORTED || state_ == ControllerState::FAILED
+        || state_ == ControllerState::COMPLETED;
     Thoth::MidEpisodeAssessment::TipIdentity actual;
     actual.plan_id = current_plan_.plan_id;
     actual.trajectory_id = current_trajectory_.trajectory_id.empty()
@@ -3120,23 +3167,39 @@ bool ExecutiveController::maybe_run_information_gap_recovery(std::unique_lock<st
     actual.tip_step_count = static_cast<int>(current_trajectory_.steps.size());
     actual.controller_state = static_cast<int>(state_);
     std::string stale_reason;
-    if (!Thoth::MidEpisodeAssessment::tipIdentityMatches(tip, actual, &stale_reason)) {
-        return false;
-    }
-    const PlanStep* tip_step = findStepById_unlocked(assess_step_id);
-    if (!tip_step || tip_step->status != StepStatus::SUCCESS) {
-        return false;
-    }
-    if (!information_gap_quiescent_unlocked()) {
+    const bool stale =
+        !discarded
+        && !Thoth::MidEpisodeAssessment::tipIdentityMatches(tip, actual, &stale_reason);
+    const PlanStep* tip_step =
+        discarded || stale ? nullptr : findStepById_unlocked(assess_step_id);
+    const bool tip_unusable =
+        !discarded && !stale && (!tip_step || tip_step->status != StepStatus::SUCCESS);
+    const bool not_quiescent =
+        !discarded && !stale && !tip_unusable && !information_gap_quiescent_unlocked();
+    if (discarded || stale || tip_unusable || not_quiescent) {
+        Thoth::GenerationRecordFields fields;
+        Thoth::MidEpisodeAssessment::fillCheckpointGenerationFields(
+            fields, generated, evidence_key, false, nullptr);
+        appendReturnedGenerationCall(generated, fields);
         return false;
     }
 
     if (!generated.ok) {
+        Thoth::GenerationRecordFields fields;
+        Thoth::MidEpisodeAssessment::fillCheckpointGenerationFields(
+            fields, generated, evidence_key, false, nullptr);
+        appendReturnedGenerationCall(generated, fields);
         Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture, assess_step_id);
         (void)persist_current_plan_unlocked();
         return false;
     }
     const auto parsed = Thoth::MidEpisodeAssessment::parseModelResponse(generated.text);
+    {
+        Thoth::GenerationRecordFields fields;
+        Thoth::MidEpisodeAssessment::fillCheckpointGenerationFields(
+            fields, generated, evidence_key, true, &parsed);
+        appendReturnedGenerationCall(generated, fields);
+    }
     if (!parsed.ok) {
         Thoth::InformationGapRecovery::markConsidered(current_trajectory_.capture, assess_step_id);
         (void)persist_current_plan_unlocked();
@@ -4474,6 +4537,16 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
                             0,
                             built.truncated);
                     }
+                    try {
+                        Thoth::GenerationRecordFields fields;
+                        Thoth::ExperienceSkeleton::fillSkeletonGenerationFields(
+                            fields,
+                            generated,
+                            applied,
+                            Thoth::ExperienceSkeleton::skeletonExtractKey(traj_id));
+                        appendReturnedGenerationCall(generated, fields);
+                    } catch (...) {
+                    }
                     if (!applied) {
                         Thoth::ExperienceSkeleton::recordSkeletonExtractFailed(capture_skel,
                                                                                traj_id);
@@ -4546,6 +4619,16 @@ void ExecutiveController::run_post_disposition_experience_enrichment() {
                         applied = Thoth::ExperienceMethodology::applyMethodologyExtractionResult(
                             capture_method, traj_method, traj_id, generated.text, 0,
                             built.truncated);
+                    }
+                    try {
+                        Thoth::GenerationRecordFields fields;
+                        Thoth::ExperienceMethodology::fillMethodologyGenerationFields(
+                            fields,
+                            generated,
+                            applied,
+                            Thoth::ExperienceMethodology::methodologyExtractKey(traj_id));
+                        appendReturnedGenerationCall(generated, fields);
+                    } catch (...) {
                     }
                     if (!applied) {
                         Thoth::ExperienceMethodology::recordMethodologyExtractFailed(capture_method,

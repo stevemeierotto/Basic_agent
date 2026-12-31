@@ -1426,6 +1426,76 @@ Cm1EvidenceAssessment assessCm1EvidenceCompletion(
     return assessment;
 }
 
+void fillCm1DiscoveryGenerationFields(GenerationRecordFields& fields,
+                                      const GenerationOutcome& generated,
+                                      const Cm1EvidenceCompletion& completion,
+                                      const std::string& corroboration_reason,
+                                      bool runtime_parsed,
+                                      const std::string& evidence_id) {
+    fields.associated_generation_id = generated.generation_id;
+    fields.completion_sha256 = sha256Hex(generated.text);
+    if (!evidence_id.empty()) {
+        fields.step_ids.push_back(evidence_id);
+    }
+    if (!generated.ok) {
+        fields.failure_class = "provider";
+        return;
+    }
+    if (!runtime_parsed) {
+        return;
+    }
+    if (completion.text.empty() || completion.finish_reason.empty()
+        || completion.finish_reason == "length") {
+        fields.has_validation_ok = true;
+        fields.validation_ok = false;
+        if (completion.finish_reason == "length") {
+            fields.failure_class = "length";
+        } else if (completion.text.empty()) {
+            fields.has_parse_ok = true;
+            fields.parse_ok = false;
+            fields.failure_class = "parse";
+        } else {
+            fields.failure_class = "schema";
+        }
+        return;
+    }
+    const std::optional<std::string> object = oneBalancedObject(completion.text);
+    bool parse_ok = false;
+    bool schema_ok = false;
+    if (object.has_value()) {
+        try {
+            const nlohmann::json parsed = nlohmann::json::parse(*object);
+            parse_ok = parsed.is_object();
+            schema_ok = parse_ok && parsed.size() == 2 && parsed.contains("label")
+                        && parsed["label"].is_string() && parsed.contains("evidence_quote")
+                        && parsed["evidence_quote"].is_string();
+            if (schema_ok) {
+                const std::string label = parsed["label"].get<std::string>();
+                schema_ok = label == "supported" || label == "contradicted"
+                            || label == "insufficient_evidence";
+            }
+        } catch (...) {
+            parse_ok = false;
+            schema_ok = false;
+        }
+    }
+    const bool accepted = corroboration_reason == "stored" || corroboration_reason == "unchanged"
+                          || corroboration_reason == "rejected";
+    fields.has_parse_ok = true;
+    fields.parse_ok = parse_ok;
+    fields.has_validation_ok = true;
+    fields.validation_ok = accepted;
+    if (accepted) {
+        fields.failure_class = "none";
+        if (corroboration_reason == "stored" || corroboration_reason == "unchanged") {
+            fields.attempt_disposition = "accepted";
+        }
+        return;
+    }
+    fields.failure_class = parse_ok ? "schema" : "parse";
+    (void)schema_ok;
+}
+
 std::optional<Cm1EvidenceJudgmentRecord> runCm1EvidenceJudgment(
     const Cm1AnswerVersionRecord& answer,
     const std::string& answer_text,
