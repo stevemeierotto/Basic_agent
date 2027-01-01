@@ -1,10 +1,11 @@
 #include "../include/gmail_read_labels_tool.h"
+#include "../include/config.h"
 #include <iostream>
 #include <sstream>
 
 using json = nlohmann::json;
 
-GmailReadLabelsTool::GmailReadLabelsTool() {
+GmailReadLabelsTool::GmailReadLabelsTool(Config* config) : config_(config) {
     // libcurl initialization is usually global, but we can ensure it here if needed
 }
 
@@ -41,6 +42,14 @@ size_t GmailReadLabelsTool::WriteCallback(void* contents, size_t size, size_t nm
 }
 
 json GmailReadLabelsTool::execute(const json& input) const {
+    if (!config_ || !config_->allow_network) {
+        return {
+            {"status", "error"},
+            {"data", json::object()},
+            {"error_message", "Network access is disabled. Set allow_network to true in config.json to enable this operation."}
+        };
+    }
+
     // 1. Validate mandatory credential_id presence (runtime usually does this)
     if (!input.contains("credential_id") || !input["credential_id"].is_string()) {
         return {

@@ -10,6 +10,8 @@
 
 #include "itool.h"
 
+class Config;
+
 /**
  * @class GmailReadMessagesTool
  * @brief Lists or reads messages from a Gmail account (Mock for Phase 5.3).
@@ -24,10 +26,14 @@ public:
         return "Lists recent messages or reads a specific message from Gmail.";
     }
 
+    explicit GmailReadMessagesTool(Config* config = nullptr);
+
     nlohmann::json input_schema() const override;
     bool requires_confirmation() const override;
     nlohmann::json execute(const nlohmann::json& input) const override;
 
+private:
+    Config* config_ = nullptr;
 };
 
 #endif // THOTH_GMAIL_READ_MESSAGES_TOOL_H

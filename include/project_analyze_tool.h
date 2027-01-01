@@ -9,6 +9,9 @@
 #define THOTH_PROJECT_ANALYZE_TOOL_H
 
 #include "itool.h"
+#include <vector>
+
+class Config;
 
 /**
  * @class ProjectAnalyzeTool
@@ -18,8 +21,10 @@
  */
 class ProjectAnalyzeTool : public ITool {
 public:
+    explicit ProjectAnalyzeTool(Config* config = nullptr);
+
     std::string name() const override { return "project_analyze"; }
-    
+
     std::string description() const override {
         return "Scans the source directory and returns a structured project graph including files, classes, and dependencies.";
     }
@@ -28,17 +33,10 @@ public:
     bool requires_confirmation() const override;
     nlohmann::json execute(const nlohmann::json& input) const override;
 
-
 private:
-    /**
-     * @brief Extracts class names from a header file.
-     */
     std::vector<std::string> extractClasses(const std::string& content) const;
-
-    /**
-     * @brief Extracts included headers from a source file.
-     */
     std::vector<std::string> extractIncludes(const std::string& content) const;
+    Config* config_ = nullptr;
 };
 
 #endif // THOTH_PROJECT_ANALYZE_TOOL_H

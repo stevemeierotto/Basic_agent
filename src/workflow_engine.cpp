@@ -1164,6 +1164,10 @@ WorkflowEngine::WorkflowEngine(
       metricsRepo_(metricsRepo),
       llm_(llm) {}
 
+void WorkflowEngine::setConfig(Config* cfg) {
+    config_ = cfg;
+}
+
 StepResult WorkflowEngine::executeStep(const PlanStep& step,
                                        const std::string& planId,
                                        const StepExecutionContext& context) {
@@ -1440,6 +1444,9 @@ StepResult WorkflowEngine::executeTool(const PlanStep& step,
             return result;
         }
 
+        if (config_) {
+            toolRegistry_->bindRuntimeConfig(config_);
+        }
         nlohmann::json toolOutput = toolRegistry_->executeTool(toolName, toolArgs);
         if (evaluateOnly && toolName == "evaluate"
             && toolOutput.value("status", "") == "success") {

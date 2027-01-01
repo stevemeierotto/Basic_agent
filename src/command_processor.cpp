@@ -1107,6 +1107,10 @@ std::string CommandProcessor::processToolCall(const std::string& response, Decis
                     return ToolRegistry::instance().executeTool(toolName, toolInput).dump();
                 }
 
+                if (config) {
+                    ToolRegistry::instance().bindRuntimeConfig(config);
+                }
+
                 if (!config || !config->enable_tools) {
                     traceLogger.addStage(
                         trace,
@@ -1248,6 +1252,10 @@ std::string CommandProcessor::approvePendingToolCall(const std::string& pending_
             } catch (...) {}
         }
         return denied.dump();
+    }
+
+    if (config) {
+        ToolRegistry::instance().bindRuntimeConfig(config);
     }
 
     if (!config || !config->enable_tools) {

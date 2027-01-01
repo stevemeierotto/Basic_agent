@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "fact_store.h"
 #include "itool.h"
 
 class Config;
@@ -26,8 +27,6 @@ enum class ToolExecutionGrant {
     None = 0,
     Operator = 1
 };
-
-namespace Thoth { class FactStore; }
 
 /**
  * @brief Global registry for all tools in the Thoth agent system.
@@ -52,6 +51,13 @@ public:
      * @brief Binds runtime config to tools that enforce security flags (e.g. allow_shell_exec).
      */
     void setConfig(Config* cfg);
+
+    /**
+     * @brief Updates the registry-level config pointer used for enable_tools.
+     * Does not re-register tools. Used by chat and executive dispatch so
+     * enable_tools is enforced without overwriting test probes.
+     */
+    void bindRuntimeConfig(Config* cfg);
 
     /**
      * @brief Executes a tool by name with the given JSON input.
@@ -91,4 +97,6 @@ public:
 private:
     std::unordered_map<std::string, std::unique_ptr<ITool>> tools_;
     mutable std::mutex mutex_;
+    Config* config_ = nullptr;
+    std::shared_ptr<Thoth::FactStore> fact_store_;
 };

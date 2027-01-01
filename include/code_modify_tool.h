@@ -9,6 +9,7 @@
 #define THOTH_CODE_MODIFY_TOOL_H
 
 #include "itool.h"
+#include <filesystem>
 
 class Config;
 
@@ -36,9 +37,12 @@ public:
 
 private:
     /**
-     * @brief Validates that a path is safe and within the project root.
+     * @brief Resolves a project-relative path and requires it to stay inside the root.
      */
-    bool isPathSafe(const std::string& relative_path, const std::string& project_root) const;
+    bool resolveSafePath(const std::string& relative_path,
+                         const std::string& project_root,
+                         std::filesystem::path& resolved,
+                         bool allow_empty) const;
 
     /**
      * @brief Applies a unified diff to a string of text.

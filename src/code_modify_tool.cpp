@@ -9,6 +9,7 @@
 #include "../include/code_modify_tool.h"
 #include "../include/file_handler.h"
 #include "../include/config.h"
+#include "../include/project_path_sandbox.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,6 +24,13 @@ namespace {
 
 constexpr const char* kShellExecDenied =
     "Shell execution is disabled. Set allow_shell_exec to true in config.json to enable this operation.";
+
+constexpr const char* kFileIoDenied =
+    "File I/O is disabled. Set allow_file_io to true in config.json to enable this operation.";
+
+bool fileIoAllowed(const Config* config) {
+    return config && config->allow_file_io;
+}
 
 } // namespace
 
@@ -47,23 +55,11 @@ bool CodeModifyTool::requires_confirmation() const {
     return true;
 }
 
-bool CodeModifyTool::isPathSafe(const std::string& relative_path, const std::string& project_root) const {
-    if (relative_path.empty()) return true; // Empty path OK for 'build' operation
-    
-    // Reject absolute paths
-    if (fs::path(relative_path).is_absolute()) return false;
-
-    // Reject path traversal
-    if (relative_path.find("..") != std::string::npos) return false;
-
-    fs::path root = fs::path(project_root).lexically_normal();
-    fs::path full = (root / relative_path).lexically_normal();
-
-    // Ensure it's still under root
-    auto root_str = root.string();
-    auto full_str = full.string();
-    
-    return full_str.substr(0, root_str.size()) == root_str;
+bool CodeModifyTool::resolveSafePath(const std::string& relative_path,
+                                    const std::string& project_root,
+                                    fs::path& resolved,
+                                    bool allow_empty) const {
+    return Thoth::resolveInsideProjectRoot(project_root, relative_path, resolved, allow_empty);
 }
 
 std::string CodeModifyTool::applyDiff(const std::string& original, const std::string& diff, std::string& error) const {
@@ -78,15 +74,25 @@ nlohmann::json CodeModifyTool::execute(const nlohmann::json& input) const {
     std::string operation = input.at("operation");
     std::string file_path = input.value("file_path", "");
 
-    if (!isPathSafe(file_path, project_root)) {
+    if (operation == "read" || operation == "apply_diff" || operation == "revert") {
+        if (!fileIoAllowed(config_)) {
+            return {
+                {"status", "error"},
+                {"data", nlohmann::json::object()},
+                {"error_message", kFileIoDenied}
+            };
+        }
+    }
+
+    fs::path full_path;
+    const bool allow_empty = (operation == "build");
+    if (!resolveSafePath(file_path, project_root, full_path, allow_empty)) {
         return {
             {"status", "error"},
             {"data", nlohmann::json::object()},
             {"error_message", "Path is outside project root or invalid: " + file_path}
         };
     }
-
-    fs::path full_path = fs::path(project_root) / file_path;
 
     if (operation == "read") {
         if (file_path.empty()) {
@@ -145,7 +151,7 @@ nlohmann::json CodeModifyTool::execute(const nlohmann::json& input) const {
         if (file_path.empty()) {
             return {{"status", "error"}, {"data", nlohmann::json::object()}, {"error_message", "file_path is required for revert operation."}};
         }
-        fs::path backup_path = full_path.string() + ".bak";
+        fs::path backup_path = fs::path(full_path.string() + ".bak");
         if (!fs::exists(backup_path)) {
             return {{"status", "error"}, {"data", nlohmann::json::object()}, {"error_message", "No backup found for file: " + file_path}};
         }

@@ -3,13 +3,15 @@
 #include "itool.h"
 #include <curl/curl.h>
 
+class Config;
+
 /**
  * @brief Tool for listing Gmail labels.
  * Implemented according to TOOLS.md v1.0
  */
 class GmailReadLabelsTool : public ITool {
 public:
-    GmailReadLabelsTool();
+    explicit GmailReadLabelsTool(Config* config = nullptr);
     ~GmailReadLabelsTool() override;
 
     std::string name() const override { return "gmail_read_labels"; }
@@ -25,4 +27,5 @@ public:
 
 private:
     static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
+    Config* config_ = nullptr;
 };

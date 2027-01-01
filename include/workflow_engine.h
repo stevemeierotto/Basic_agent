@@ -105,7 +105,7 @@ public:
         LLMInterface* llm = nullptr);
 
     void setLLMInterface(LLMInterface* llm) { llm_ = llm; }
-    void setConfig(Config* cfg) { config_ = cfg; }
+    void setConfig(Config* cfg);
 
     virtual ~WorkflowEngine() = default;
 

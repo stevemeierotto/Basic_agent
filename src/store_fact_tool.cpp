@@ -7,9 +7,11 @@
  */
 
 #include "../include/store_fact_tool.h"
+#include "../include/config.h"
 #include <chrono>
 
-StoreFactTool::StoreFactTool(Thoth::FactStore& fact_store) : fact_store_(fact_store) {}
+StoreFactTool::StoreFactTool(Thoth::FactStore& fact_store, Config* config)
+    : fact_store_(fact_store), config_(config) {}
 
 nlohmann::json StoreFactTool::input_schema() const {
     return {
@@ -30,6 +32,14 @@ bool StoreFactTool::requires_confirmation() const {
 }
 
 nlohmann::json StoreFactTool::execute(const nlohmann::json& input) const {
+    if (!config_ || !config_->allow_file_io) {
+        return {
+            {"status", "error"},
+            {"data", nlohmann::json::object()},
+            {"error_message", "File I/O is disabled. Set allow_file_io to true in config.json to enable this operation."}
+        };
+    }
+
     Thoth::Fact fact;
     fact.key = input.at("key");
     fact.value = input.at("value");

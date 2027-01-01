@@ -29,17 +29,33 @@ ToolRegistry::ToolRegistry() {
 
 void ToolRegistry::initialize(std::shared_ptr<Thoth::FactStore> factStore, class LLMInterface* llm) {
     if (factStore) {
-        registerTool(std::make_unique<StoreFactTool>(*factStore));
+        fact_store_ = factStore;
+        registerTool(std::make_unique<StoreFactTool>(*factStore, config_));
     }
     if (llm) {
         registerTool(std::make_unique<SelfCorrectTool>(*llm));
     }
 }
 
+void ToolRegistry::bindRuntimeConfig(Config* cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = cfg;
+}
+
 void ToolRegistry::setConfig(Config* cfg) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_ = cfg;
+    }
     registerTool(std::make_unique<RunTestsTool>(cfg));
     registerTool(std::make_unique<CodeModifyTool>(cfg));
     registerTool(std::make_unique<WebScrapeTool>(cfg));
+    registerTool(std::make_unique<ProjectAnalyzeTool>(cfg));
+    registerTool(std::make_unique<GmailReadLabelsTool>(cfg));
+    registerTool(std::make_unique<GmailReadMessagesTool>(cfg));
+    if (fact_store_) {
+        registerTool(std::make_unique<StoreFactTool>(*fact_store_, cfg));
+    }
 }
 
 void ToolRegistry::registerTool(std::unique_ptr<ITool> tool) {
@@ -64,6 +80,14 @@ nlohmann::json ToolRegistry::executeTool(const std::string& name,
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_ || !config_->enable_tools) {
+        return {
+            {"status", "error"},
+            {"error_message", "Tools are disabled. Set enable_tools to true in config.json to enable tool execution."},
+            {"tool", name}
+        };
+    }
+
     auto it = tools_.find(name);
     if (it == tools_.end()) {
         return {

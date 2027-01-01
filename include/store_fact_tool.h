@@ -11,6 +11,8 @@
 #include "itool.h"
 #include "fact_store.h"
 
+class Config;
+
 /**
  * @class StoreFactTool
  * @brief Enables the agent to persist structured knowledge.
@@ -19,7 +21,7 @@
  */
 class StoreFactTool : public ITool {
 public:
-    explicit StoreFactTool(Thoth::FactStore& fact_store);
+    explicit StoreFactTool(Thoth::FactStore& fact_store, Config* config = nullptr);
 
     std::string name() const override { return "store_fact"; }
     
@@ -34,6 +36,7 @@ public:
 
 private:
     Thoth::FactStore& fact_store_;
+    Config* config_ = nullptr;
 };
 
 #endif // THOTH_STORE_FACT_TOOL_H

@@ -8,12 +8,23 @@
 
 #include "../include/project_analyze_tool.h"
 #include "../include/file_handler.h"
+#include "../include/config.h"
+#include "../include/project_path_sandbox.h"
 #include <filesystem>
 #include <fstream>
 #include <regex>
 #include <iostream>
 
 namespace fs = std::filesystem;
+
+namespace {
+
+constexpr const char* kFileIoDenied =
+    "File I/O is disabled. Set allow_file_io to true in config.json to enable this operation.";
+
+}  // namespace
+
+ProjectAnalyzeTool::ProjectAnalyzeTool(Config* config) : config_(config) {}
 
 nlohmann::json ProjectAnalyzeTool::input_schema() const {
     return {
@@ -52,18 +63,44 @@ std::vector<std::string> ProjectAnalyzeTool::extractIncludes(const std::string& 
 }
 
 nlohmann::json ProjectAnalyzeTool::execute(const nlohmann::json& input) const {
+    if (!config_ || !config_->allow_file_io) {
+        return {
+            {"status", "error"},
+            {"data", nlohmann::json::object()},
+            {"error_message", kFileIoDenied}
+        };
+    }
+
     FileHandler fh;
     std::string project_root = fh.getProjectRoot();
     std::string relative_path = input.value("root_path", "./");
-    
-    fs::path target_path = fs::path(project_root) / relative_path;
-    target_path = target_path.lexically_normal();
+    if (relative_path.empty() || relative_path == "." || relative_path == "./") {
+        relative_path.clear();
+    }
+
+    fs::path project_root_resolved;
+    if (!Thoth::resolveInsideProjectRoot(project_root, "", project_root_resolved, true)) {
+        return {
+            {"status", "error"},
+            {"data", nlohmann::json::object()},
+            {"error_message", "Project root is invalid."}
+        };
+    }
+
+    fs::path target_path;
+    if (!Thoth::resolveInsideProjectRoot(project_root, relative_path, target_path, true)) {
+        return {
+            {"status", "error"},
+            {"data", nlohmann::json::object()},
+            {"error_message", "Path is outside project root or invalid: " + input.value("root_path", "./")}
+        };
+    }
 
     if (!fs::exists(target_path) || !fs::is_directory(target_path)) {
         return {
             {"status", "error"},
             {"data", nlohmann::json::object()},
-            {"error_message", "Root path does not exist or is not a directory: " + relative_path}
+            {"error_message", "Root path does not exist or is not a directory: " + input.value("root_path", "./")}
         };
     }
 
@@ -75,9 +112,18 @@ nlohmann::json ProjectAnalyzeTool::execute(const nlohmann::json& input) const {
         for (const auto& entry : fs::recursive_directory_iterator(target_path)) {
             if (!entry.is_regular_file()) continue;
 
+            std::error_code ec;
+            const fs::path resolved_entry = fs::weakly_canonical(entry.path(), ec);
+            if (ec || !Thoth::pathIsInsideRoot(resolved_entry, project_root_resolved)) {
+                continue;
+            }
+
             std::string path = fs::relative(entry.path(), target_path).string();
-            std::string ext = entry.path().extension().string();
-            size_t size = entry.file_size();
+            std::string ext = resolved_entry.extension().string();
+            size_t size = fs::file_size(resolved_entry, ec);
+            if (ec) {
+                continue;
+            }
 
             files_json.push_back({
                 {"path", path},
@@ -85,7 +131,7 @@ nlohmann::json ProjectAnalyzeTool::execute(const nlohmann::json& input) const {
             });
 
             if (ext == ".h" || ext == ".hpp" || ext == ".cpp" || ext == ".cc") {
-                std::ifstream in(entry.path());
+                std::ifstream in(resolved_entry);
                 if (in.is_open()) {
                     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                     

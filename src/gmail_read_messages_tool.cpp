@@ -7,6 +7,9 @@
  */
 
 #include "../include/gmail_read_messages_tool.h"
+#include "../include/config.h"
+
+GmailReadMessagesTool::GmailReadMessagesTool(Config* config) : config_(config) {}
 
 nlohmann::json GmailReadMessagesTool::input_schema() const {
     return {
@@ -29,6 +32,13 @@ bool GmailReadMessagesTool::requires_confirmation() const {
 }
 
 nlohmann::json GmailReadMessagesTool::execute(const nlohmann::json& input) const {
+    if (!config_ || !config_->allow_network) {
+        return {
+            {"status", "error"},
+            {"data", nlohmann::json::object()},
+            {"error_message", "Network access is disabled. Set allow_network to true in config.json to enable this operation."}
+        };
+    }
 
     std::string operation = input.at("operation");
 
